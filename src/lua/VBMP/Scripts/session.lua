@@ -18,7 +18,7 @@ local T = codec.T
 
 local M = {}
 
-M.MOD_BUILD = 9                 -- bump when the protocol or sync behaviour changes (2: 0.3.0, messages 12-26; 3: 0.6.0, STORY 27; 4: 0.7.0, REGION 28, TRAV 29; 5: 0.8.0, MISSION 30; 6: 0.9.0, PLAYER_GEAR 31, PLAYER_FIRE 32; 7: 0.10.0, LOG_REQ 33, LOG_CHUNK 34, backpack copied on join; 8: 0.11.0, BOSS_BAR 35; 9: 0.12.0, MISSION codes 3-5 for extractions)
+M.MOD_BUILD = 10                 -- bump when the protocol or sync behaviour changes (2: 0.3.0, messages 12-26; 3: 0.6.0, STORY 27; 4: 0.7.0, REGION 28, TRAV 29; 5: 0.8.0, MISSION 30; 6: 0.9.0, PLAYER_GEAR 31, PLAYER_FIRE 32; 7: 0.10.0, LOG_REQ 33, LOG_CHUNK 34, backpack copied on join; 8: 0.11.0, BOSS_BAR 35; 9: 0.12.0, MISSION codes 3-5 for extractions; 10: 0.13.0, ABILITY 36)
 local SEND_RATE = 1 / 30
 local HELLO_EVERY = 1.0
 local HELLO_GIVE_UP = 30.0
@@ -29,6 +29,7 @@ local ACCEPT_SCAN_EVERY = 2.0
 local AWAY_LIMIT = 10.0     -- a client this long in another level than the host is brought back
 local PULL_QUIET = 90.0     -- ...but not within this long of a world send to it (loads take a while)
 local TIMEOUT = 45.0       -- level loads stall the game thread (and our loops) for many seconds
+local RECONNECT_WINDOW = 90.0   -- client: after the host timed out, keep asking this long before giving up
 local FRIEND_IMMEDIATE = 3
 
 local function valid(o) return o ~= nil and o:IsValid() end
@@ -81,6 +82,7 @@ function M.new(opts)
     local mission = opts.mission
     -- Teammates' arms, gun and bullets (avatars.lua).
     local avatars = opts.avatars
+    local abilities = opts.abilities
     local bossbar = opts.bossbar
     local peerlogs = opts.peerlogs
     local lastDownFlag = 0
@@ -150,6 +152,7 @@ function M.new(opts)
     end
 
     local function dropPeer(id, why)
+        local levelAtDrop = S.peers[id] and S.peers[id].level or nil
         if S.peers[id] then
             log(string.format("peer left: %s (%s) - %s", tostring(S.peers[id].name), tostring(id), why))
             H("notify", tostring(S.peers[id].name) .. " 离开了（" .. why .. "）")
@@ -161,7 +164,18 @@ function M.new(opts)
         H("removeTeammate", id)
         -- The host is gone (said bye / timed out): main.lua ends the client session, so the save
         -- guard switches back at the main menu and carries the out-of-run gains home.
-        if S.mode == "client" and id == S.hostId and why ~= "session stopped" then S.hostGone = why end
+        -- 0.13.0: a host that timed out (not one that said bye) gets RECONNECT_WINDOW s of HELLOs first,
+        -- like mature co-op mods do: a network hiccup no longer throws the player back to the menu.
+        if S.mode == "client" and id == S.hostId and why == "timed out" and not S.reconnectUntil then
+            S.reconnectUntil = S.now + RECONNECT_WINDOW
+            S.hostLevelAtDrop = levelAtDrop
+            S.state = "connecting"
+            timers.hello = HELLO_EVERY
+            log("host timed out - reconnecting for " .. RECONNECT_WINDOW .. " s")
+            H("notify", "和房主的连接断了，正在重连（最多 " .. math.floor(RECONNECT_WINDOW) .. " 秒）…", nil, 8)
+        elseif S.mode == "client" and id == S.hostId and why ~= "session stopped" then
+            S.hostGone = why
+        end
     end
 
     local function fail(reason)
@@ -207,6 +221,7 @@ function M.new(opts)
             if traversal then traversal.setRole("host") end
             if mission then mission.setRole("host") end
             if avatars then avatars.setRole("host") end
+            if abilities then abilities.setRole("host") end
             if bossbar then bossbar.setRole("host") end
         elseif S.mode == "client" then
             setPresence("client")
@@ -235,6 +250,7 @@ function M.new(opts)
             if traversal then traversal.setRole("client") end
             if mission then mission.setRole("client") end
             if avatars then avatars.setRole("client") end
+            if abilities then abilities.setRole("client") end
             if bossbar then bossbar.setRole("client") end
         elseif S.mode == "loopback" then
             addPeer(tr.fakePeer, "Loopback")
@@ -273,6 +289,7 @@ function M.new(opts)
         if traversal then pcall(traversal.clear) end
         if mission then pcall(mission.clear) end
         if avatars then pcall(avatars.clear) end
+        if abilities then pcall(abilities.clear) end
         if peerlogs then pcall(peerlogs.clear) end
         if bossbar then pcall(bossbar.clear) end
         if damagesync then pcall(damagesync.clear) end
@@ -377,9 +394,17 @@ function M.new(opts)
         elseif kind == T.WELCOME and S.mode == "client" then
             if S.state ~= "connected" then
                 log("connected to host " .. tostring(a))
-                -- first contact: now the client's save may be backed up and protected (before the
-                -- host save, which follows WELCOME, is loaded)
-                if opts.onConnected then pcall(opts.onConnected) end
+                if S.reconnectUntil then
+                    S.reconnectUntil = nil
+                    S.reconnectedAt = S.now
+                    log("reconnected to the host")
+                    H("notify", "已重新连上房主", nil, 5)
+                elseif not S.everConnected then
+                    -- first contact: now the client's save may be backed up and protected (before
+                    -- the host save, which follows WELCOME, is loaded)
+                    if opts.onConnected then pcall(opts.onConnected) end
+                end
+                S.everConnected = true
                 if peerlogs then send(sender, T.LOG_REQ, true, 1) end
             end
             S.state = "connected"
@@ -408,6 +433,13 @@ function M.new(opts)
             if kind == T.PLAYER_GEAR then avatars.onGear(sender, a) else avatars.onFire(sender, a, b, c, d, e) end
             if S.mode == "host" then
                 for id in pairs(S.peers) do if id ~= sender then sendRaw(id, bytes, kind == T.PLAYER_GEAR) end end
+            end
+        elseif kind == T.ABILITY then
+            if not abilities then return end
+            if S.mode == "host" and not S.peers[sender] then return end
+            abilities.onRemote(a, b, c, d, e, f, g, h, i, j)
+            if S.mode == "host" then
+                for id in pairs(S.peers) do if id ~= sender then sendRaw(id, bytes, true) end end
             end
         elseif kind == T.LEVEL then
             local p = S.peers[sender] or (S.mode == "client" and addPeer(sender, nil)) or nil
@@ -492,7 +524,15 @@ function M.new(opts)
                 sendRaw(a, bytes, true)                       -- client revives client: forward
             end
         elseif kind == T.WORLD_SAVE then
-            if worldsync and S.mode == "client" and sender == S.hostId then worldsync.onChunk(a, b, c, d) end
+            if worldsync and S.mode == "client" and sender == S.hostId then
+                -- After a reconnect the host sends its save again (we are new to it). If we never
+                -- left its level, loading it would only throw us back to the saved spot: skip it.
+                if S.reconnectedAt and S.now - S.reconnectedAt < 15 and S.hostLevelAtDrop and S.hostLevelAtDrop == lastLevelSent then
+                    if c == 0 then log("reconnect: still in the host's level, its save is not loaded again") end
+                    return
+                end
+                worldsync.onChunk(a, b, c, d)
+            end
         elseif kind == T.DST_BREAK then
             if not destruction then return end
             if S.mode == "host" and knownPeer(sender) then destruction.onRemote(a, b, c, d, sender)
@@ -599,7 +639,13 @@ function M.new(opts)
                 timers.hello = 0
                 send(S.hostId, T.HELLO, true, M.MOD_BUILD, S.selfName)
             end
-            if now - started > (opts.helloGiveUp or HELLO_GIVE_UP) then
+            if S.reconnectUntil then
+                if now > S.reconnectUntil then
+                    log("reconnect: host did not answer in " .. RECONNECT_WINDOW .. " s")
+                    S.reconnectUntil = nil
+                    S.hostGone = "timed out"
+                end
+            elseif now - started > (opts.helloGiveUp or HELLO_GIVE_UP) then
                 fail("连接超时（房主没有回应）。确认两人版本相同；房主点 [离开联机] 再重新开房，然后再加入")
                 log("join: host did not answer in " .. (opts.helloGiveUp or HELLO_GIVE_UP) .. " s")
             end
@@ -809,6 +855,12 @@ function M.new(opts)
             local vs = avatars.stats
             table.insert(lines, string.format("队友手枪：%d　开火钩 %d　发弹 %d　显示 %d　装备 %d",
                 vs.avatars, vs.fireHooks or 0, vs.shotsSent, vs.shotsShown, vs.gearSent))
+        end
+        if abilities and abilities.role then
+            local as = abilities.stats
+            local ds = damagesync and damagesync.stats or {}
+            table.insert(lines, string.format("手雷技能：发 %d　显示 %d　复制品伤害清零 %d　|　爆炸转发 %d　收 %d",
+                as.sent, as.shown, as.zeroed, ds.radialSent or 0, ds.radialApplied or 0))
         end
         local st = tr.stats
         if st then table.insert(lines, string.format("包：发 %d　收 %d　失败 %d", st.sent, st.recv, st.sendFail)) end

@@ -159,12 +159,15 @@ local traversal = require("traversal").new(log)
 local mission = require("mission").new(log, { localPlayer = aggroLib.localPlayer })
 -- Teammates' arms, gun and bullets. On the host the aggro stand-in is the avatar and is moved
 -- every frame here instead of by aggro.lua.
-local avatars = require("avatars").new(log, { localPlayer = aggroLib.localPlayer, aggro = enemies.aggro })
+local avatars = require("avatars").new(log, { localPlayer = aggroLib.localPlayer, aggro = enemies.aggro, showArms = readIni().teammate_arms == "1" })
 enemies.aggro.externallyMoved = true
 -- Logs swapped with the other player after a join (peerlogs.lua).
 local peerlogs = require("peerlogs").new(log, SAVED)
 -- The host's boss health bar replayed on clients (bossbar.lua).
 local bossbar = require("bossbar").new(log, { playerController = aggroLib.localController })
+-- Teammates' grenades and ability actors, copied without damage (abilities.lua).
+local abilities = require("abilities").new(log)
+damagesync.isCopyDamage = abilities.isCopyDamage
 local session = nil
 local lastNow = nil
 
@@ -412,6 +415,7 @@ local function startSession(mode, hostId, via, steamHost)
         avatars = (mode ~= "loopback") and avatars or nil,
         peerlogs = (mode ~= "loopback") and peerlogs or nil,
         bossbar = (mode ~= "loopback") and bossbar or nil,
+        abilities = (mode ~= "loopback") and abilities or nil,
         hostId = hostId or (cfg.host and math.tointeger(tonumber(cfg.host))) or nil,
         name = cfg.name,
         -- Steam: finding the host's presence and NAT traversal take longer than a file link
@@ -611,11 +615,17 @@ local function netStep()
             return
         end
         if valid(player) then puppets.spawnPending({ now = now, world = player:GetWorld() }) end
+        pcall(puppets.animateAll, now)
         if session.mode ~= "loopback" and avatars.role then
             local ok, err = pcall(avatars.tick, dt, { world = valid(player) and player:GetWorld() or nil, puppets = puppets },
                 function(path) session.broadcast("PLAYER_GEAR", true, path) end,
                 function(x, y, z, yaw, pitch) session.broadcast("PLAYER_FIRE", false, x, y, z, yaw, pitch) end)
             if not ok then log("avatars tick failed: " .. tostring(err)) end
+        end
+        if session.mode ~= "loopback" and abilities.role then
+            local ok, err = pcall(abilities.tick, valid(player) and player:GetWorld() or nil,
+                function(...) session.broadcast("ABILITY", true, ...) end)
+            if not ok then log("abilities tick failed: " .. tostring(err)) end
         end
         if enemies.role == "client" then
             local ok, err = pcall(enemies.clientTick, valid(player) and player:GetWorld() or nil)
@@ -637,7 +647,9 @@ local function renderStep()
     end
     local level = nil
     pcall(function() level = player:GetWorld():GetFName():ToString() end)
-    puppets.tick({ now = now, level = level, halfHeight = halfHeight, cameraYaw = cameraYaw })
+    local me = nil
+    pcall(function() me = player:K2_GetActorLocation() end)
+    puppets.tick({ now = now, level = level, halfHeight = halfHeight, cameraYaw = cameraYaw, me = me })
     if avatars.role then avatars.frame(puppets) end
     if enemies.role == "client" then enemies.clientRender(now) end
     -- Data only (no widget creation) - safe inside the tick hook.
@@ -736,6 +748,7 @@ local function selfTest()
         { T.PLAYER_FIRE, -900.5, -199280.25, 5900, 270.5, -3.25 },
         { T.LOG_REQ, 1 },
         { T.BOSS_BAR, 1, 52000, 52000, 0, 0, "Boss", 2, 3 },
+        { T.ABILITY, "ImpactGrenade", -919.5, -199294.25, 5877, 0, 21.25, 0, 2702.5, 0, 1054.75 },
         { T.LOG_CHUNK, "steam", 70000, 30000, "12:00:01  Steam 已初始化\n" },
         { T.PLAYER_HIT, 20 },
         { T.DST_BREAK, "BP_DST_M25_4x4_Floor_C_UAID_D8BBC116F90D4F7102_c290eee8a16c5ac0_1466998180", -1192.5, -196694.5, 7165.75 },

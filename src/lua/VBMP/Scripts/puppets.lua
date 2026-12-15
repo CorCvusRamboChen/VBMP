@@ -19,6 +19,18 @@ local INTERP_DELAY = 0.12        -- seconds behind the newest sample
 local KEEP = 1.5                 -- seconds of samples kept
 local MAX_EXTRAPOLATE = 0.25     -- hold position if packets stop for longer than this
 local PUPPET_MESH = "/Game/ConversationGesturesAnimationPack/Demo/Characters/Mannequins/Meshes/SKM_Quinn_Simple.SKM_Quinn_Simple"
+-- Teammate body (user 2026-12-16: "要能够看到互相人物的形象，可以从怪物那边改造"): the Ranger
+-- enemy's mesh and its own locomotion animations, played as single animations (no AnimBP, no
+-- enemy actor: a real enemy would join enemy pools, mission counts and the client's removal of
+-- local enemies). Covered with the glowing ice overlay so it never reads as an enemy (self-test
+-- 2026-12-16, screenshots 77-79 and ice.png: plain it is a black robot with red lights).
+local BODY_MESH = "/Game/ProjectLima/Meshes/Enemies/Ranger/SK_Ranger.SK_Ranger"
+local BODY_OVERLAY = "/Game/ElementalOverlays/Ice/BaseMaterial/M_IceOverlay2.M_IceOverlay2"
+local ANIM_DIR = "/Game/ProjectLima/Animations/AnimationExports/Enemies/Ranger/AS_ENM_Ranger_"
+local ANIMS = { "Idle", "Walk_F", "Walk_B", "Walk_L", "Walk_R", "Run_F", "Run_B", "Run_L", "Run_R",
+    "Run_FL", "Run_FR", "Run_BL", "Run_BR", "Fall_Loop_Up", "Fall_Loop_Down" }
+local WALK_SPEED, RUN_SPEED, AIR_SPEED = 40, 330, 300     -- units / s
+local NEAR_HIDE = 150             -- a body inside us is hidden (we load the same save spot)
 local FALLBACK_MESH = "/Engine/BasicShapes/Cylinder.Cylinder"
 local MOVABLE = 2                -- EComponentMobility::Movable
 local TEXT_CENTER = 1            -- EHorizTextAligment::EHTA_Center
@@ -87,15 +99,40 @@ function M.new(log)
         log("host extra: navigation invoker " .. (okNav and "registered" or ("FAILED: " .. tostring(err))))
     end
 
+    -- Clips are looked up by path every time, never kept as objects: a level change lets the
+    -- engine collect assets nothing else holds, and a kept object then is a dangling pointer
+    -- (after the client loaded the host world it hung, the run before crashed - 2026-12-16).
+    local function clip(name)
+        local a = findOrLoad(ANIM_DIR .. name .. ".AS_ENM_Ranger_" .. name)
+        return valid(a) and a or nil
+    end
+    local anims = {}
+    for _, n in ipairs(ANIMS) do anims[n] = true end
+
     local function spawnPuppet(peer, world, at)
-        local mesh = findOrLoad(PUPPET_MESH)
+        local body = findOrLoad(BODY_MESH)
+        local mesh = valid(body) and body or findOrLoad(PUPPET_MESH)
         local actor
         if valid(mesh) then
             actor = spawnActor(world, "SkeletalMeshActor", at)
             if valid(actor) then
-                actor.SkeletalMeshComponent:SetMobility(MOVABLE)
-                actor.SkeletalMeshComponent:SetSkeletalMeshAsset(mesh)
+                local c = actor.SkeletalMeshComponent
+                c:SetMobility(MOVABLE)
+                c:SetSkeletalMeshAsset(mesh)
                 peer.kind = "mannequin"
+                if valid(body) then
+                    peer.kind = "body"
+                    local overlay = findOrLoad(BODY_OVERLAY)
+                    if valid(overlay) then pcall(function() c:SetOverlayMaterial(overlay) end) end
+                    pcall(function() c:SetCastShadow(true) end)
+                    peer.anim = nil
+                    local idle = clip("Idle")
+                    if idle then
+                        -- the first PlayAnimation creates the anim instance: here, outside any hook
+                        local okA = pcall(function() c:PlayAnimation(idle, true) end)
+                        if okA then peer.anim = "Idle" end
+                    end
+                end
             end
         end
         if not valid(actor) then
@@ -178,6 +215,62 @@ function M.new(log)
         end
     end
 
+    -- Locomotion for the body: velocity from the newest samples (the network rate, smoothed),
+    -- direction relative to where the teammate faces, then idle / walk / run / falling. Only a
+    -- change of clip calls PlayAnimation. Runs from the network loop (P.animateAll), NOT from the
+    -- ReceiveTick hook: PlayAnimation there crashed the client (access violation inside a call
+    -- from Lua, dual test 2026-12-16) - the first call creates the single-node anim instance.
+    local function animate(p, s, now)
+        local smp = p.samples
+        local n = #smp
+        local vx, vy, vz = 0, 0, 0
+        if n >= 2 then
+            local a, b = smp[math.max(1, n - 3)], smp[n]
+            local dt = b.t - a.t
+            if dt > 0.01 then vx, vy, vz = (b.X - a.X) / dt, (b.Y - a.Y) / dt, (b.Z - a.Z) / dt end
+            if now - b.t > 0.5 then vx, vy, vz = 0, 0, 0 end      -- no news: stand still
+        end
+        local speed = math.sqrt(vx * vx + vy * vy)
+        local want
+        if vz > AIR_SPEED then want = "Fall_Loop_Up"
+        elseif vz < -AIR_SPEED then want = "Fall_Loop_Down"
+        elseif speed < WALK_SPEED then want = "Idle"
+        else
+            local rel = (math.deg(math.atan(vy, vx)) - (s.Yaw or 0) + 540) % 360 - 180   -- 0 ahead, 90 right
+            local run = speed >= RUN_SPEED
+            local dir
+            if run then
+                local dirs = { "F", "FR", "R", "BR", "B", "BL", "L", "FL" }
+                dir = dirs[(math.floor((rel + 22.5) / 45) % 8) + 1]
+            else
+                local dirs = { "F", "R", "B", "L" }
+                dir = dirs[(math.floor((rel + 45) / 90) % 4) + 1]
+            end
+            want = (run and "Run_" or "Walk_") .. dir
+        end
+        if want ~= p.anim and anims[want] then
+            local a = clip(want)
+            if a then
+                p.anim = want
+                p.actor.SkeletalMeshComponent:PlayAnimation(a, true)
+                P.clipChanges = (P.clipChanges or 0) + 1
+                if P.clipChanges <= 20 then
+                    log(string.format("puppet body %s: %s (%.0f u/s)", tostring(p.name), want, speed))
+                end
+            end
+        end
+    end
+
+    -- Network loop: pick each shown body's clip (see animate).
+    function P.animateAll(now)
+        for _, p in pairs(P.peers) do
+            if p.kind == "body" and p.bodyShown and valid(p.actor) and p.cur then
+                local ok, err = pcall(animate, p, p.cur, now)
+                if not ok and not p.animError then p.animError = true; log("puppet body animation failed: " .. tostring(err)) end
+            end
+        end
+    end
+
     -- Per-frame, from the ReceiveTick hook: only moves puppets that already exist.
     -- ctx: { now, level, halfHeight, cameraYaw }
     function P.tick(ctx)
@@ -189,12 +282,17 @@ function M.new(log)
                 if not valid(p.actor) then p.wantSpawn = { X = s.X, Y = s.Y, Z = s.Z } end
                 if valid(p.actor) then
                     local z, yaw = s.Z, s.Yaw
-                    if p.kind == "mannequin" then z, yaw = z - ctx.halfHeight, yaw - 90 end
+                    if p.kind == "mannequin" or p.kind == "body" then z, yaw = z - ctx.halfHeight, yaw - 90 end
                     p.actor:SetActorHiddenInGame(false)
-                    -- the teammate's arms and gun stand in for the mannequin (avatars.lua); the
-                    -- puppet stays for its name tag and streaming source
+                    -- The body is the teammate's figure; the old mannequin gave way to the arms and
+                    -- gun (avatars.lua). Either way a teammate standing inside us is hidden.
                     -- (real state, not a cached flag: the puppet actor is remade after a level load)
-                    local want = not p.avatarUp
+                    local want = (p.kind == "body") or not p.avatarUp
+                    if want and ctx.me then
+                        local dx, dy, dz = ctx.me.X - s.X, ctx.me.Y - s.Y, ctx.me.Z - s.Z
+                        if dx * dx + dy * dy + dz * dz < NEAR_HIDE * NEAR_HIDE then want = false end
+                    end
+                    p.bodyShown = (p.kind == "body") and want
                     for _, f in ipairs({ "SkeletalMeshComponent", "StaticMeshComponent" }) do
                         pcall(function()
                             local c = p.actor[f]

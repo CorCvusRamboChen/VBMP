@@ -243,7 +243,9 @@ function M.new(log, opts)
             giveGear(v)
             if valid(v.actor) then
                 hideHud(v)
-                setShown(v, not nearMe(v.actor))
+                -- 0.13.0: the teammate's figure is the body (puppets.lua); the first-person arms and
+                -- gun stay hidden unless VBMP.ini teammate_arms=1 (the bullets still leave from it)
+                setShown(v, opts.showArms == true and not nearMe(v.actor))
             end
             p.avatarUp = valid(v.actor)
         end

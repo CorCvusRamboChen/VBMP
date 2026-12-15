@@ -96,12 +96,27 @@ function M.new(log)
     function D.install()
         if hooked then return end
         hooked = true
+        -- A teammate's grenade / ability copy (abilities.lua) deals no damage here and is never
+        -- forwarded: the thrower's own damage already reaches the host. Its damage call names the
+        -- local player as causer, so it is recognised by where it happens (D.isCopyDamage).
+        local function copyAt(x, y, z, point)
+            return not applying and D.isCopyDamage ~= nil and D.isCopyDamage(x, y, z, point) == true
+        end
         pcall(RegisterHook, GS .. "ApplyPointDamage", function(_, actor, dmg, dir, _hit, inst, _causer, dtype)
-            pcall(onPoint, actor, dmg, dir, inst, dtype)
+            local zeroed = false
+            pcall(function()
+                local a = actor:get()
+                if valid(a) then
+                    local l = a:K2_GetActorLocation()
+                    if copyAt(l.X, l.Y, l.Z, true) then dmg:set(0); zeroed = true end
+                end
+            end)
+            if not zeroed then pcall(onPoint, actor, dmg, dir, inst, dtype) end
         end)
         pcall(RegisterHook, GS .. "ApplyRadialDamage", function(_, _w, base, origin, radius, dtype, _ign, _causer, inst, full, chan)
             pcall(function()
                 local o = origin:get()
+                if copyAt(o.X, o.Y, o.Z, false) then base:set(0); return end
                 onRadial({ kind = 0, x = o.X, y = o.Y, z = o.Z, base = base:get(), min = 0, inner = radius:get(),
                     outer = radius:get(), falloff = 0, full = full:get() and 1 or 0, channel = chan:get(),
                     dtype = dtPath(dtype), inst = inst:get() })
@@ -110,6 +125,7 @@ function M.new(log)
         pcall(RegisterHook, GS .. "ApplyRadialDamageWithFalloff", function(_, _w, base, min, origin, inner, outer, falloff, dtype, _ign, _causer, inst, chan)
             pcall(function()
                 local o = origin:get()
+                if copyAt(o.X, o.Y, o.Z, false) then base:set(0); min:set(0); return end
                 onRadial({ kind = 1, x = o.X, y = o.Y, z = o.Z, base = base:get(), min = min:get(), inner = inner:get(),
                     outer = outer:get(), falloff = falloff:get(), full = 0, channel = chan:get(),
                     dtype = dtPath(dtype), inst = inst:get() })

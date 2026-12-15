@@ -1,0 +1,29 @@
+name: check
+on:
+  push:
+  pull_request:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lua 5.4 and luacheck
+        run: sudo apt-get update && sudo apt-get install -y lua5.4 lua-check
+      - name: Lua syntax
+        run: |
+          for f in $(find src/lua -name '*.lua'); do luac5.4 -p "$f" || exit 1; done
+          echo "all Lua files parse"
+      - name: Undefined globals (luacheck)
+        run: luacheck src/lua
+      - name: Codec round trip
+        run: lua5.4 tools/ci/test_codec.lua
+      - name: PowerShell syntax
+        shell: pwsh
+        run: |
+          $bad = 0
+          Get-ChildItem -Recurse -Include *.ps1 src, tools | ForEach-Object {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errs) | Out-Null
+            if ($errs) { $bad++; Write-Host "$($_.FullName): $($errs[0].Message)" }
+          }
+          if ($bad) { exit 1 } else { 'all PowerShell files parse' }

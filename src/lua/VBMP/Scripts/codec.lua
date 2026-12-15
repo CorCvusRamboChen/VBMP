@@ -63,6 +63,7 @@ M.T = {
     LOG_REQ = 33,       -- "<B"         host <-> client after a join: send me your logs (peerlogs.lua)
     LOG_CHUNK = 34,     -- "<s1I4I4s2"  a piece of a log: tag (steam/game/update), total, offset, bytes
     BOSS_BAR = 35,      -- "<Bffffs1BH" host -> clients: a call on the boss health bar (bossbar.lua)
+    ABILITY = 36,       -- "<s1fffffffff" a player's grenade / ability actor: kind, location, rotation, velocity (abilities.lua)
 }
 M.NAMES = {}
 for k, v in pairs(M.T) do M.NAMES[v] = k end
@@ -104,6 +105,7 @@ local BODY = {
     [M.T.LOG_REQ] = "<B",
     [M.T.LOG_CHUNK] = "<s1I4I4s2",
     [M.T.BOSS_BAR] = "<Bffffs1BH",
+    [M.T.ABILITY] = "<s1fffffffff",
 }
 
 -- s1 strings hold at most 255 bytes.
