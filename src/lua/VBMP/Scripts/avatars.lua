@@ -254,6 +254,8 @@ function M.new(log, opts)
         V.shotsIn = {}
         for _, s in ipairs(inbox) do
             local v = V.peers[s.id]
+            local pp = ctx.puppets.peers[s.id]
+            if pp then pp.fireTicks = 8 end      -- the body plays its attack clip (puppets.lua)
             local d = dirOf(s.yaw, s.pitch)
             local to = { X = s.x + d.X * BULLET_RANGE, Y = s.y + d.Y * BULLET_RANGE, Z = s.z + d.Z * BULLET_RANGE }
             local from = { X = s.x + d.X * 60, Y = s.y + d.Y * 60, Z = s.z + d.Z * 60 - 15 }

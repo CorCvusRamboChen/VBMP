@@ -32,6 +32,15 @@ try {
         } finally { $src.Close() }
         $n++
     }
+    # the two newest crash reports (CrashContext only: the minidumps are large)
+    $crashes = Join-Path $Dir 'Crashes'
+    Get-ChildItem $crashes -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 2 | ForEach-Object {
+        $ctx = Join-Path $_.FullName 'CrashContext.runtime-xml'
+        if (Test-Path $ctx) {
+            Copy-Item $ctx (Join-Path $tmp ("crash-" + $_.LastWriteTime.ToString('yyyyMMdd-HHmmss') + '.xml'))
+            $n++
+        }
+    }
     $desktop = [Environment]::GetFolderPath('Desktop')
     if (-not $desktop -or -not (Test-Path $desktop)) { $desktop = $Dir }
     $zip = Join-Path $desktop "VBMP-logs-$stamp.zip"

@@ -28,7 +28,7 @@ local BODY_MESH = "/Game/ProjectLima/Meshes/Enemies/Ranger/SK_Ranger.SK_Ranger"
 local BODY_OVERLAY = "/Game/ElementalOverlays/Ice/BaseMaterial/M_IceOverlay2.M_IceOverlay2"
 local ANIM_DIR = "/Game/ProjectLima/Animations/AnimationExports/Enemies/Ranger/AS_ENM_Ranger_"
 local ANIMS = { "Idle", "Walk_F", "Walk_B", "Walk_L", "Walk_R", "Run_F", "Run_B", "Run_L", "Run_R",
-    "Run_FL", "Run_FR", "Run_BL", "Run_BR", "Fall_Loop_Up", "Fall_Loop_Down" }
+    "Run_FL", "Run_FR", "Run_BL", "Run_BR", "Fall_Loop_Up", "Fall_Loop_Down", "Attack_Primary" }
 local WALK_SPEED, RUN_SPEED, AIR_SPEED = 40, 330, 300     -- units / s
 local NEAR_HIDE = 150             -- a body inside us is hidden (we load the same save spot)
 local FALLBACK_MESH = "/Engine/BasicShapes/Cylinder.Cylinder"
@@ -232,7 +232,11 @@ function M.new(log)
         end
         local speed = math.sqrt(vx * vx + vy * vy)
         local want
-        if vz > AIR_SPEED then want = "Fall_Loop_Up"
+        -- a shot from this teammate (avatars.lua sets fireTicks) shows as the Ranger's own attack clip
+        if (p.fireTicks or 0) > 0 then
+            p.fireTicks = p.fireTicks - 1
+            want = "Attack_Primary"
+        elseif vz > AIR_SPEED then want = "Fall_Loop_Up"
         elseif vz < -AIR_SPEED then want = "Fall_Loop_Down"
         elseif speed < WALK_SPEED then want = "Idle"
         else

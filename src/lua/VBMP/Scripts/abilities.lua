@@ -137,10 +137,12 @@ function M.new(log)
     end
 
     -- Network loop (actors are spawned here, not in a hook). send(kind, x, y, z, p, yw, r, vx, vy, vz)
+    local ticks = 0
     function A.tick(world, send)
         if not A.role then return end
         tryHooks()
-        pcall(pollNew)
+        ticks = ticks + 1
+        if ticks % 8 == 0 then pcall(pollNew) end      -- every 8th network tick (~4 Hz) is plenty
         local out = A.out
         A.out = {}
         for _, ev in ipairs(out) do
