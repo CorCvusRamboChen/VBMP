@@ -972,6 +972,12 @@ function M.new(opts)
                 else
                     send(S.hostId, T.REGION, true, cls, x, y, z, px, py, pz)
                 end
+            end, function()
+                local list = {}
+                for _, p in pairs(S.peers) do
+                    if p.pos and (not lastLevelSent or p.level == lastLevelSent) then list[#list + 1] = p.pos end
+                end
+                return list
             end)
             if not ok then log("region tick failed: " .. tostring(err)) end
         end

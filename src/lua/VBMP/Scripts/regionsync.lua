@@ -31,6 +31,12 @@ local HOVER_MAX = 25
 -- member walking ahead: announcing it teleported the host back to the joining client's spot.
 local QUIET_AFTER_LOAD = 10
 local WALKED = 3000
+-- The edge of a region often lies over a gap that the leader is just jumping across (6500 wide in
+-- Biome 6): put there, the others hung in the air for HOVER_MAX (three-player test 2026-12-25). So
+-- they go next to a teammate who is in the region (spheres: radius ~11400) with ground below, and
+-- wait up to WAIT_LANDED for one. A teammate's puppet is a streaming source: the ground there loads
+-- in 1-2 s, right after a level load it took 23.
+local INSIDE, WAIT_LANDED = 12000, 20
 local JOIN_FAR = 4000            -- a client that loaded this far from the host is brought to it
 M.HOST_AT = "@host"              -- region name of "this is where the host is" (session.lua, RESYNC)
 
@@ -100,15 +106,46 @@ function M.new(log, hud, localPlayer)
         if #R.inbox < 8 then table.insert(R.inbox, { cls = cls, x = x, y = y, z = z, px = px, py = py, pz = pz, from = from }) end
     end
 
-    local function teleport(ev)
+    local function groundUnder(me, x, y, z, depth)
+        local ks = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
+        local ok, hit = pcall(function()
+            return ks:LineTraceSingle(me, { X = x, Y = y, Z = z }, { X = x, Y = y, Z = z - depth }, 0, false, {}, 0, {}, true,
+                { R = 0, G = 0, B = 0, A = 0 }, { R = 0, G = 0, B = 0, A = 0 }, 0)
+        end)
+        return ok and hit == true
+    end
+
+    -- Next to a teammate who stands in the new region, or nil while nobody does (anywhere: then
+    -- just where the nearest of them is).
+    local function landing(ev, mates, anywhere)
+        local me = localPlayer()
+        if not valid(me) then return nil end
+        local best, bestD = nil, math.huge
+        for _, p in ipairs(mates) do
+            local d = (p.X - ev.px) ^ 2 + (p.Y - ev.py) ^ 2
+            if d < bestD and (p.X - ev.x) ^ 2 + (p.Y - ev.y) ^ 2 < INSIDE * INSIDE and (anywhere or groundUnder(me, p.X, p.Y, p.Z, 400)) then
+                best, bestD = p, d
+            end
+        end
+        if not best then return nil end
+        local ang = math.random() * 2 * math.pi
+        for i = 0, 5 do
+            local x, y = best.X + math.cos(ang + i * math.pi / 3) * 150, best.Y + math.sin(ang + i * math.pi / 3) * 150
+            if groundUnder(me, x, y, best.Z + 50, 450) then return { X = x, Y = y, Z = best.Z } end
+        end
+        return { X = best.X, Y = best.Y, Z = best.Z }
+    end
+
+    -- at: where landing() found ground; without it the spot where the teammate entered the region
+    local function teleport(ev, at)
         local me = localPlayer()
         if not valid(me) then return false end
+        if at then ev.px, ev.py, ev.pz = at.X, at.Y, at.Z end
         local l = me:K2_GetActorLocation()
         local d = math.sqrt((l.X - ev.px) ^ 2 + (l.Y - ev.py) ^ 2 + (l.Z - ev.pz) ^ 2)
         if d < NEAR then log(string.format("region: already %.0f from the teammate, no teleport", d)); return true end
-        local ang = math.random() * 2 * math.pi
         local ok = pcall(function()
-            me:K2_SetActorLocation({ X = ev.px + math.cos(ang) * 150, Y = ev.py + math.sin(ang) * 150, Z = ev.pz + 60 }, false, {}, true)
+            me:K2_SetActorLocation({ X = ev.px, Y = ev.py, Z = ev.pz + 60 }, false, {}, true)
         end)
         R.stats.teleported = R.stats.teleported + (ok and 1 or 0)
         log(string.format("region: teleported %.0f to the teammate in %s %s", d, ev.cls, ok and "ok" or "FAILED"))
@@ -127,22 +164,13 @@ function M.new(log, hud, localPlayer)
         return ok
     end
 
-    local function groundBelow(me)
-        local ks = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary")
-        local l = me:K2_GetActorLocation()
-        local okT, hit = pcall(function()
-            return ks:LineTraceSingle(me, { X = l.X, Y = l.Y, Z = l.Z }, { X = l.X, Y = l.Y, Z = l.Z - 3000 }, 0, false, {}, 0, {}, true,
-                { R = 0, G = 0, B = 0, A = 0 }, { R = 0, G = 0, B = 0, A = 0 }, 0)
-        end)
-        return okT and hit == true
-    end
-
     local function hoverTick()
         local h = R.hover
         if not h then return end
         if not valid(h.me) or not valid(h.cm) then R.hover = nil; return end
         h.cm.Velocity = { X = 0, Y = 0, Z = 0 }
-        local landed = groundBelow(h.me)
+        local l = h.me:K2_GetActorLocation()
+        local landed = groundUnder(h.me, l.X, l.Y, l.Z, 3000)
         if landed or now >= h.untilT then
             h.cm.GravityScale = h.g
             R.hover = nil
@@ -151,7 +179,8 @@ function M.new(log, hud, localPlayer)
     end
 
     -- Network loop. send(cls, x, y, z, px, py, pz, exceptPeer): host -> clients, client -> host.
-    function R.tick(dt, send)
+    -- mates(): positions of the teammates in our level.
+    function R.tick(dt, send, mates)
         now = now + dt
         hookT = hookT + dt
         if hookT >= HOOK_EVERY then hookT = 0; tryHook() end
@@ -192,9 +221,16 @@ function M.new(log, hud, localPlayer)
             ::continue::
         end
         if R.pending and now >= R.pending.at then
-            local ev = R.pending.ev
-            R.pending = nil
-            teleport(ev)
+            local p = R.pending
+            local at = mates and landing(p.ev, mates()) or nil
+            if at or not mates or now >= p.at + WAIT_LANDED then
+                R.pending = nil
+                at = at or mates and landing(p.ev, mates(), true) or nil
+                teleport(p.ev, at)
+            elseif not p.told then
+                p.told = true
+                pcall(hud.notify, "等队友落地后把你传送过去", nil, 4)
+            end
         end
         pcall(hoverTick)
     end
