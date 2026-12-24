@@ -65,7 +65,8 @@ M.T = {
     BOSS_BAR = 35,      -- "<Bffffs1BH" host -> clients: a call on the boss health bar (bossbar.lua)
     RESYNC = 37,        -- "<s2"        client -> host: my world (this level) is ready, send me its state
     ENEMY_ANIM = 38,    -- "<I4Bffs2s1" host -> clients: net id, 1 montage (a rate, b start) / 2 boss attack
-                        --              (a number), montage path, section (enemies.lua)
+                        --              (a number) / 3 boss stage / 4 element (a type, b 1 added 0 gone), montage
+                        --              path, section (enemies.lua)
     GAME_INFO = 39,     -- "<s1s1"      both ways after a join: Steam build id of the game, VBMP version
     REVIVING = 41,      -- "<i8B"       that player is being revived by the sender: percent done, 0 = stopped
     MARK = 42,          -- "<fffB"      the sender points at a place: x, y, z, kind (0 place, 1 enemy) (mark.lua)
@@ -74,6 +75,12 @@ M.T = {
     GIVE = 45,          -- "<i8I4Bi4s2" to that player: transfer number, what (0 item, 1 credits), how many,
                         --              the item's data asset (give.lua); the host forwards
     GIVE_REPLY = 46,    -- "<i8I4B"     back to the giver: transfer number, 1 taken / 0 cannot be taken
+    ENEMY_STATUS = 47,  -- "<I4I2BBffffff" host -> clients: net id, level, armour type (1 armour, 2 shield), flags
+                        --              (1 staggered), shield, max, armour, max, stagger, max (enemies.lua)
+    HIT_RESULT = 48,    -- "<I4i4BBB"   host -> the client whose hit it was: net id, damage, flags (1 critical,
+                        --              2 killed, 4 armour or shield broken, 8 by an explosion), resistance, element
+    PLAYER_MODS = 49,   -- "<fffB"      client -> host: what scales this player's damage: critical, elemental,
+                        --              elemental duration, flags (1 always elemental)
     REJOIN = 40,        -- ""           host -> a client it dropped that still sends: say HELLO again
     ABILITY = 36,       -- "<s1fffffffff" a player's grenade / ability actor: kind, location, rotation, velocity (abilities.lua)
 }
@@ -128,6 +135,9 @@ local BODY = {
     [M.T.SAY] = "<B",
     [M.T.GIVE] = "<i8I4Bi4s2",
     [M.T.GIVE_REPLY] = "<i8I4B",
+    [M.T.ENEMY_STATUS] = "<I4I2BBffffff",
+    [M.T.HIT_RESULT] = "<I4i4BBB",
+    [M.T.PLAYER_MODS] = "<fffB",
 }
 
 -- s1 strings hold at most 255 bytes.

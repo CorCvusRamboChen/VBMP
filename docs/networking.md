@@ -9,7 +9,11 @@
 - 辅助进程最多接 3 个好友；断线的人回来时拿回原来的位置；第 5 个人收到"房间已满（最多 4 人）"
 - 邀请：Steam 的 `InviteUserToGame`，连接字符串 `vbmp_join=<房主 SteamID64>`，Steam 会把它放进朋友的游戏启动参数；朋友已经在游戏里时，靠 rich presence `vbmpinv`（房主写的被邀请名单）弹出提示
 - 主菜单里的开房提醒：辅助进程 `watch` 角色每隔几秒看一次好友的 rich presence，写进 `VBMP_steam_watch.txt`，进入联机就退出
-- 离线测试：`tools/ci/test_players.lua`（房主 + 3 个客户端）、`tools/ci/test_steam_helper.ps1`（谁收到哪个包），CI 都跑
+- 敌人状态（0.16.0）：`ENEMY_STATUS` 47，房主每 0.2 秒看一次，变了才发：等级、护甲类型、是否失衡，护盾 / 护甲 / 失衡条各自的当前值和上限。`ENEMY_ANIM` 38 的操作 4 是元素层数
+- 命中结果：`HIT_RESULT` 48，房主 → 打的那个客户端：伤害数字、标记（1 暴击、2 打死、4 打破护盾或护甲、8 爆炸造成）、抗性、元素
+- 客户端的加成：`PLAYER_MODS` 49，暴击倍率、元素伤害倍率、元素时长加成、必定附加元素；变了就发，另外每 20 秒重发一次
+- 下一个可用的消息编号：50
+- 离线测试：`tools/ci/test_players.lua`（房主 + 3 个客户端）、`tools/ci/test_invites.lua`（好友和邀请）、`tools/ci/test_steam_helper.ps1`（谁收到哪个包），CI 都跑
 
 ## 默认：Steam P2P 辅助进程（2026-11-05 起，0.4.0）
 

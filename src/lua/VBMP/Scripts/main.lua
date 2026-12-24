@@ -210,6 +210,7 @@ local bossbar = require("bossbar").new(log, { playerController = aggroLib.localC
 local abilities = require("abilities").new(log)
 damagesync.isCopyDamage = abilities.isCopyDamage
 damagesync.isReplayedBoss = enemies.isReplayedBoss
+damagesync.withShooter = enemies.withShooter
 worldsync.onProblem = function(text) hud.notify(text, nil, 15) end
 local session = nil
 local lastNow = nil

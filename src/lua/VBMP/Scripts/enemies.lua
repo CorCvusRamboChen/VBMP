@@ -38,6 +38,10 @@ local GM_ADD = "/Game/ProjectLima/Blueprints/Modes/GM_LimaGameMode.GM_LimaGameMo
 -- BP_Weapon_SMG_C, DamageType_Normal_C)).
 local POINT_DAMAGE = "/Script/Engine.GameplayStatics:ApplyPointDamage"
 local ANY_DAMAGE = "/Script/Engine.GameplayStatics:ApplyDamage"
+local RADIAL_DAMAGE = { "/Script/Engine.GameplayStatics:ApplyRadialDamage", "/Script/Engine.GameplayStatics:ApplyRadialDamageWithFalloff" }
+-- The player an enemy knows: whom it is after (aggro.lua), and also whom it tells about the hits it
+-- takes and whose bonuses scale their damage.
+local ITS_PLAYER = "As CH Lima Character"
 -- Only against garbage. It was 100000, and a client's stronger hits did nothing at all: late builds
 -- reach that, a boss of the fifth zone has 100000 health per stage (four-player test 2026-12-24).
 local MAX_HIT = 1e12
@@ -46,6 +50,9 @@ local MAX_HIT = 1e12
 -- with ActorResponsible = nil spawns a real bullet that hurts the local player through
 -- DealDamageToPlayer (15 per hit; the enemy's own shots did 18.75 - its multiplier is not replayed).
 local PC_FIRE = "/Game/ProjectLima/Blueprints/Modes/PC_LimaPlayerController.PC_LimaPlayerController_C:FireProjectileFromPool"
+-- The falling damage number, called for every hit an enemy takes (Location, Number, Critical?, Resist,
+-- ElementType), whoever dealt it.
+local PC_NUMBER = "/Game/ProjectLima/Blueprints/Modes/PC_LimaPlayerController.PC_LimaPlayerController_C:CreateDamageNumber"
 local MAX_SHOTS_QUEUED = 64
 local DROPS_ON_CLIENTS = true
 
@@ -75,6 +82,11 @@ local ENEMY_BASE = "/Game/ProjectLima/Blueprints/Characters/Enemies/CH_AI_Base.C
 local BOSS_BASE = "/Game/ProjectLima/Blueprints/Characters/Enemies/Boss/CH_AI_Boss.CH_AI_Boss_C"
 local MONTAGE_PROXY = "/Script/AnimGraphRuntime.PlayMontageCallbackProxy:CreateProxyObjectForPlayMontage"
 local ANIM_MONTAGE, ANIM_ATTACK, ANIM_STAGE = 1, 2, 3     -- 3: a boss stage ended (a = Stage), its loot drops
+local ANIM_ELEMENT = 4                                     -- an element stack: a = Enum_ElementalType, b 1 more / 0 gone
+local ENEMY_CLASS = "/Game/ProjectLima/Blueprints/Characters/Enemies/CH_AI_Enemy.CH_AI_Enemy_C"
+local STATUS_EVERY = 4          -- states between two looks at shield, armour, stagger (0.2 s)
+local MODS_EVERY = 2            -- s between two looks at what scales our own damage
+local MODS_AGAIN = 20           -- s after which it is sent again anyway (the host may have changed)
 local BOSS_REPLAY_FOR = 8       -- s after a replayed boss attack in which its bullets/blasts are not forwarded
 local RESPAWN_TRIES = 5         -- a mirror whose actor vanished is made again at most this often
 local PROP_LIFE = 30            -- s a client keeps a boss of the intro sequence that the sequence did not remove
@@ -137,6 +149,12 @@ function M.new(log, hud)
         hostShots = {},          -- host: enemy bullets seen by the fire hook, routed in hostTick
         clientShots = {},        -- client: bullets aimed at us, replayed in clientTick
         noDrops = {},            -- host: actor address -> true: it died without dropping anything
+        numbers = {},            -- host: damage numbers of the client hit being applied
+        hostResults = {},        -- host: HIT_RESULTs to send
+        mods = {},               -- host: peer -> what scales that player's damage (PLAYER_MODS)
+        results = {},            -- client: HIT_RESULTs to show
+        feedback = {},           -- client: net id -> our hits of this frame, for the hit marker
+        looted = {},             -- client: actor address -> true: the game itself has run SpawnDropLoot
         hostAnims = {},          -- host: montages / boss attacks seen by the hooks, sent in hostTick
         clientAnims = {},        -- client: the same, to replay in clientTick
         unknown = {},            -- client: id -> states received for an enemy we have no mirror of
@@ -193,6 +211,9 @@ function M.new(log, hud)
         if dir then pcall(function() local v = dir:get(); h.x, h.y, h.z = v.X, v.Y, v.Z end) end
         if hit then pcall(function() h.bone = hit:get().BoneName:ToString() end) end
         table.insert(E.pendingHits, h)
+        local f = E.feedback[id] or { n = 0 }
+        f.n, f.dtype = f.n + 1, h.dtype
+        E.feedback[id] = f
     end
 
     -- Host: an enemy plays a montage / starts an attack. Hook callbacks: queue only.
@@ -229,6 +250,16 @@ function M.new(log, hud)
         if id and E.byId[id] then table.insert(E.hostAnims, { op = ANIM_STAGE, id = id, n = num(a, "Stage") or 0 }) end
     end
 
+    -- Host: an enemy got an element stack / lost them. Hook callbacks: queue only.
+    local function onElement(self, kind, added)
+        if E.role ~= "host" or #E.hostAnims >= 64 then return end
+        local a = self:get()
+        if not valid(a) then return end
+        local id = E.idOf[a:GetAddress()]
+        local n = kind:get()
+        if id and E.byId[id] and n ~= 0 then table.insert(E.hostAnims, { op = ANIM_ELEMENT, id = id, n = n, added = added }) end
+    end
+
     -- Host: the host's own shots/blows on an enemy (for "it attacks whoever hit it last").
     -- applyHit's own ApplyPointDamage calls are skipped through E.applying.
     local function onHostDamage(actor)
@@ -237,6 +268,34 @@ function M.new(log, hud)
         if not valid(a) then return end
         local id = E.idOf[a:GetAddress()]
         if id then E.aggro.noteHit(id, "host") end
+        return id
+    end
+
+    -- The host's own hit on an enemy that is after a teammate: without this the hit marker and the
+    -- damage bonuses were those of the teammate's stand-in. Lent before the engine call, back after it
+    -- (calls can be nested: a breaking shield shocks others).
+    local lent = {}
+    local function lendHost(one)
+        local list = {}
+        table.insert(lent, list)
+        if E.role ~= "host" or E.applying then return end
+        local me = localPlayer()
+        if not valid(me) then return end
+        for id, who in pairs(one and { [one] = E.aggro.assigned[one] } or E.aggro.assigned) do
+            local e = who ~= "host" and E.byId[id]
+            if e and not e.dead and valid(e.actor) then
+                local ref = e.actor[ITS_PLAYER]
+                if valid(ref) and ref:GetAddress() ~= me:GetAddress() then
+                    e.actor[ITS_PLAYER] = me
+                    table.insert(list, { e.actor, ref })
+                end
+            end
+        end
+    end
+    local function takeBack()
+        for _, x in ipairs(table.remove(lent) or {}) do
+            if valid(x[1]) and valid(x[2]) then x[1][ITS_PLAYER] = x[2] end
+        end
     end
 
     local function tryHook()
@@ -258,12 +317,23 @@ function M.new(log, hud)
                 pcall(onDamage, actor, dmg, nil, nil, dtype)
             end)
             hitHooked = true
+            pcall(LoadAsset, ENEMY_CLASS)
+            pcall(RegisterHook, ENEMY_CLASS .. ":SpawnDropLoot", function(self)
+                if E.role ~= "client" then return end
+                pcall(function() local a = self:get(); if valid(a) then E.looted[a:GetAddress()] = true end end)
+            end)
             log("enemies: hit hooks " .. (ok1 and "point ok" or ("point FAILED " .. tostring(e1))) ..
                 ", " .. (ok2 and "any ok" or ("any FAILED " .. tostring(e2))))
         end
         if not hostHitHooked and E.role == "host" then
-            local ok1 = pcall(RegisterHook, POINT_DAMAGE, function(_, actor) pcall(onHostDamage, actor) end)
-            local ok2 = pcall(RegisterHook, ANY_DAMAGE, function(_, actor) pcall(onHostDamage, actor) end)
+            local function before(_, actor)
+                local ok, id = pcall(onHostDamage, actor)
+                if not pcall(lendHost, ok and id or 0) and #lent == 0 then table.insert(lent, {}) end
+            end
+            local function after() pcall(takeBack) end
+            local ok1 = pcall(RegisterHook, POINT_DAMAGE, before, after)
+            local ok2 = pcall(RegisterHook, ANY_DAMAGE, before, after)
+            for _, fn in ipairs(RADIAL_DAMAGE) do pcall(RegisterHook, fn, function() pcall(lendHost) end, after) end
             hostHitHooked = true
             log("enemies: host hit hooks " .. tostring(ok1) .. "/" .. tostring(ok2))
         end
@@ -275,6 +345,15 @@ function M.new(log, hud)
             local ok3 = pcall(RegisterHook, BOSS_BASE .. ":SpawnBossStageLoot", function(self) pcall(onStageLoot, self) end)
             -- what a dying enemy drops: one that blew itself up drops nothing, for nobody
             -- (the mite has its own copy of the function)
+            pcall(RegisterHook, ENEMY_BASE .. ":AddElementalStack", function(self, t) pcall(onElement, self, t, 1) end)
+            pcall(RegisterHook, ENEMY_BASE .. ":RemoveStacks", function(self, t) pcall(onElement, self, t, 0) end)
+            pcall(RegisterHook, PC_NUMBER, function(_, at, n, crit, resist, element)
+                if not E.applying or #E.numbers >= 64 then return end
+                pcall(function()
+                    local l = at:get()
+                    table.insert(E.numbers, { X = l.X, Y = l.Y, Z = l.Z, n = n:get(), crit = crit:get() == true, resist = resist:get(), element = element:get() })
+                end)
+            end)
             for _, c in ipairs({ ENEMY_BASE, MITE }) do
                 pcall(LoadAsset, c)
                 pcall(RegisterHook, c .. ":InitiateDeathEvent", function(self, bypass)
@@ -301,6 +380,8 @@ function M.new(log, hud)
         E.byId, E.idOf, E.pendingAdds, E.pendingSpawns, E.mirrors = {}, {}, {}, {}, {}
         E.pendingHits, E.hostHits, E.hostShots, E.clientShots = {}, {}, {}, {}
         E.hostAnims, E.clientAnims, E.unknown, E.props = {}, {}, {}, {}
+        E.mods, E.results, E.feedback, E.looted, E.sentMods = {}, {}, {}, {}, nil
+        E.numbers, E.hostResults = {}, {}
         tryHook()
     end
 
@@ -431,7 +512,7 @@ function M.new(log, hud)
             if valid(e.actor) and not e.dead then
                 local l, r = e.actor:K2_GetActorLocation(), e.actor:K2_GetActorRotation()
                 sendTo("ENEMY_SPAWN", true, id, e.path, l.X, l.Y, l.Z, r.Yaw)
-                e.sentAt = nil                              -- its state follows with the next batch
+                e.sentAt, e.status = nil, nil               -- its state follows with the next batch
             end
         end
     end
@@ -452,6 +533,69 @@ function M.new(log, hud)
         E.byId, E.idOf, E.props = {}, {}, {}
         E.hostHits, E.hostShots, E.hostAnims, E.noDrops = {}, {}, {}, {}
         E.hostAdoptPool(function() end)          -- nobody is in this world yet (session.lua, RESYNC)
+    end
+
+    -- What scales a client's damage in the game's own formula (session.lua, PLAYER_MODS).
+    function E.hostOnMods(sender, crit, elemental, duration, flags)
+        local function ok(v, max) return type(v) == "number" and v == v and v >= 0 and v <= max end
+        if not (ok(crit, 1000) and ok(elemental, 1000) and ok(duration, 1000)) then return end
+        E.mods[sender] = { crit = crit, elemental = elemental, duration = duration, always = (flags & 1) ~= 0 }
+    end
+
+    -- An enemy tells "its" player about every hit it takes (hit marker, on-hit mods) and multiplies the
+    -- damage by that player's bonuses. For a client's hit that is not the host: the enemy is lent the
+    -- client's stand-in, which carries the client's bonuses (traced 2026-12-25; without any player
+    -- the damage comes out as 0).
+    local function shooterOf(sender)
+        local s = E.aggro.stands and E.aggro.stands[sender]
+        if not s or not valid(s.actor) then return nil end
+        local m = E.mods[sender]
+        if m and s.mods ~= m then
+            s.mods = m
+            pcall(function()
+                s.actor.VAR_CriticalMultiplier = m.crit
+                s.actor.VAR_ElementalDamageMultiplier = m.elemental
+                s.actor.VAR_ElementalDurationAddition = m.duration
+                s.actor["VAR_AlwaysApplyElemental?"] = m.always
+            end)
+        end
+        return s.actor
+    end
+
+    -- Host: run fn, which deals a client's damage, as that client: `one` enemy (its id) or any of them.
+    -- What the enemies took goes back to the client (HIT_RESULT).
+    function E.withShooter(sender, fn, one)
+        local shooter = shooterOf(sender)
+        local list = {}
+        for id, e in pairs(one and { [one] = E.byId[one] } or E.byId) do
+            if not e.dead and valid(e.actor) then
+                local a = e.actor
+                local x = { id = id, a = a, at = a:K2_GetActorLocation(), kind = num(a, "ArmourType") or 0, shield = num(a, "ShieldHealth") or 0 }
+                local ref = shooter and a[ITS_PLAYER]
+                if valid(ref) then x.ref = ref; a[ITS_PLAYER] = shooter end
+                table.insert(list, x)
+            end
+        end
+        E.applying, E.numbers = true, {}
+        local ok, err = pcall(fn)
+        E.applying = false
+        for _, x in ipairs(list) do
+            if x.ref and valid(x.a) then x.a[ITS_PLAYER] = x.ref end
+        end
+        for _, r in ipairs(E.numbers) do
+            local best, bestD = nil, one and math.huge or 3000 * 3000      -- a boss is big
+            for _, x in ipairs(list) do
+                local d = dist2(r, x.at)
+                if d < bestD then best, bestD = x, d end
+            end
+            if best and type(r.n) == "number" and valid(best.a) and #E.hostResults < 128 then
+                local a = best.a
+                local broke = best.kind == 1 and num(a, "ArmourType") == 0 or best.shield > 0 and num(a, "ShieldHealth") == 0
+                table.insert(E.hostResults, { sender, best.id, math.max(-2147483648, math.min(2147483647, math.floor(r.n + 0.5))),
+                    (r.crit and 1 or 0) | (a["Alive?"] == false and 2 or 0) | (broke and 4 or 0) | (one and 0 or 8), r.resist or 0, r.element or 0 })
+            end
+        end
+        return ok, err
     end
 
     -- Client hit intent (session.lua, already checked to come from a known peer).
@@ -476,12 +620,10 @@ function M.new(log, hud)
         local hit = {}
         if h.bone ~= "" and h.bone ~= "None" then hit = { BoneName = FName(h.bone) } end
         -- The game's own path: TakeDamage -> ReceivePointDamage -> SetHealth (armour, crits) -> DeathEvent.
-        E.applying = true
-        local ok, err = pcall(function()
+        local ok, err = E.withShooter(h.sender, function()
             gs:ApplyPointDamage(e.actor, h.dmg, { X = h.x, Y = h.y, Z = h.z }, hit,
                 valid(pc) and pc or nil, valid(me) and me or nil, dtc)
-        end)
-        E.applying = false
+        end, h.id)
         if not ok then return false, tostring(err) end
         E.aggro.noteHit(h.id, h.sender)
         return true
@@ -529,6 +671,24 @@ function M.new(log, hud)
                 end
             end
         end
+    end
+
+    -- Level, shield, armour and stagger of an enemy, when they change (0.16.0; clients used to see a
+    -- level 1 enemy without its shield, which their bullets did nothing to).
+    local round = 0
+    local function hostStatus(id, e, send)
+        local a = e.actor
+        local tier, kind = num(a, "Tier") or 1, num(a, "ArmourType") or 0
+        local sh, shMax = num(a, "ShieldHealth") or 0, num(a, "ShieldMaxHealth") or 0
+        local ar, arMax = num(a, "ArmourHealth") or 0, num(a, "ArmourMaxHealth") or 0
+        local st, stMax = num(a, "StaggerHealth") or 0, num(a, "StaggerMaxHealth") or 0
+        local flags = a["IsStaggered?"] == true and 1 or 0
+        -- the stagger bar refills all the time: tenths are enough for it
+        local key = string.format("%d %d %d %.0f %.0f %.0f %.0f %d %.0f", tier, kind, flags, sh, shMax, ar, arMax,
+            stMax > 0 and math.floor(st / stMax * 10) or 0, stMax)
+        if key == e.status then return end
+        e.status = key
+        send("ENEMY_STATUS", true, id, math.max(0, math.min(65535, math.floor(tier))), kind & 255, flags, sh, shMax, ar, arMax, st, stMax)
     end
 
     function E.hostTick(dt, send, ctx)
@@ -585,6 +745,12 @@ function M.new(log, hud)
             end
         end
 
+        local results = E.hostResults
+        E.hostResults = {}
+        for _, r in ipairs(results) do
+            if ctx and ctx.sendTo then ctx.sendTo(r[1], "HIT_RESULT", true, table.unpack(r, 2)) end
+        end
+
         local anims = E.hostAnims
         E.hostAnims = {}
         for _, ev in ipairs(anims) do
@@ -597,6 +763,8 @@ function M.new(log, hud)
                     E.stats.anims = E.stats.anims + 1
                 elseif ev.op == ANIM_STAGE then
                     send("ENEMY_ANIM", true, ev.id, ANIM_STAGE, ev.n, 0, "", "")
+                elseif ev.op == ANIM_ELEMENT then
+                    send("ENEMY_ANIM", true, ev.id, ANIM_ELEMENT, ev.n or 0, ev.added, "", "")
                 elseif not (e.boss and ev.path:find("Attack", 1, true)) then
                     -- a boss's attack montages come with the replayed attack
                     send("ENEMY_ANIM", true, ev.id, ANIM_MONTAGE, ev.rate, ev.pos, ev.path, ev.section)
@@ -608,6 +776,7 @@ function M.new(log, hud)
         timer = timer + dt
         if timer < STATE_EVERY then return end
         timer = 0
+        round = (round + 1) % STATUS_EVERY
         for id, e in pairs(E.byId) do
             local at = valid(e.actor) and e.dead and e.actor:K2_GetActorLocation()
             if at and (at.X ~= 0 or at.Y ~= 0 or at.Z ~= 0) then
@@ -624,6 +793,7 @@ function M.new(log, hud)
                     e.sentAt, e.sX, e.sY, e.sZ, e.sYaw, e.sHp, e.sMax = E.now, l.X, l.Y, l.Z, r.Yaw, hp, maxHp
                     send("ENEMY_STATE", false, id, l.X, l.Y, l.Z, r.Yaw, hp, maxHp)
                 end
+                if round == 0 or not e.status then hostStatus(id, e, send) end
                 local empty = hp <= 0 and hp ~= -1 or (hp == -1 and (num(e.actor, "Health") or 1) <= 0)
                 local okL, alive = pcall(function() return e.actor["Alive?"] end)
                 if okL and alive == true then e.wasAlive = true end
@@ -683,6 +853,7 @@ function M.new(log, hud)
         end
         E.byId, E.mirrors, E.pendingSpawns, E.pendingAdds = {}, {}, {}, {}
         E.pendingHits, E.clientShots, E.clientAnims, E.unknown = {}, {}, {}, {}
+        E.results, E.feedback, E.looted, E.sentMods = {}, {}, {}, nil
     end
 
     -- True once when the host keeps talking about enemies we have no mirror of (a lost spawn).
@@ -712,6 +883,91 @@ function M.new(log, hud)
         if hp and hp >= 0 then e.hostHp, e.hostMaxHp = hp, maxHp end
     end
 
+    function E.clientOnStatus(id, tier, kind, flags, shield, shieldMax, armour, armourMax, stagger, staggerMax)
+        local st = { tier = tier, kind = kind, staggered = (flags & 1) ~= 0, shield = shield, shieldMax = shieldMax,
+            armour = armour, armourMax = armourMax, stagger = stagger, staggerMax = staggerMax }
+        local e = E.byId[id]
+        if e then e.status = st; return end
+        for _, p in ipairs(E.pendingSpawns) do if p.id == id then p.status = st; return end end
+    end
+
+    function E.clientOnHitResult(id, damage, flags, resist, element)
+        if #E.results < 64 then
+            table.insert(E.results, { id = id, n = damage, crit = (flags & 1) ~= 0, killed = (flags & 2) ~= 0, broke = (flags & 4) ~= 0, blast = (flags & 8) ~= 0,
+                resist = resist, element = element })
+        end
+    end
+
+    -- Shield, armour and stagger of the host's enemy on our copy, through the game's own functions:
+    -- InitiateShield / InitiateArmour put the effect mesh on, BreakShield / CrackArmour are the whole
+    -- break (effect, sound, meshes off). A stagger's own entry (StaggerEnemy) stops half way without an
+    -- AI controller, so its pieces are called (traced 2026-12-25).
+    local function applyStatus(e)
+        local s, a = e.status, e.actor
+        if s == e.shownStatus then return end
+        local was = e.shownStatus
+        e.shownStatus = s
+        a.Tier = s.tier
+        if s.kind ~= 0 or not was then a.ArmourType = s.kind end
+        a.ShieldMaxHealth, a.ShieldHealth = s.shieldMax, s.shield
+        a.ArmourMaxHealth, a.ArmourHealth = s.armourMax, s.armour
+        a.StaggerMaxHealth, a.StaggerHealth = s.staggerMax, s.stagger
+        local bar = a["As WBP Enemy Health Bar"]
+        if (not was or was.tier ~= s.tier) and valid(bar) and not e.boss then
+            bar:InitiateHealthBar(num(a, "Health") or 1, num(a, "MaxHealth") or 1, bar.EnemyNameText:GetText(), s.kind, s.tier, s.armour, s.armourMax)
+        end
+        if s.shield > 0 and not e.shieldOn then e.shieldOn = true; a:InitiateShield(); a.ShieldMaxHealth, a.ShieldHealth = s.shieldMax, s.shield end
+        if s.armour > 0 and s.kind == 1 and not e.armourOn then e.armourOn = true; a:InitiateArmour(); a.ArmourMaxHealth, a.ArmourHealth = s.armourMax, s.armour end
+        -- a breaking shield shocks the enemies around it: the host's world does that
+        aggroLib.busy = true
+        if s.shield <= 0 and e.shieldOn then e.shieldOn = false; pcall(function() a:BreakShield() end) end
+        if (s.armour <= 0 or s.kind ~= 1) and e.armourOn then e.armourOn = false; pcall(function() a:CrackArmour() end) end
+        aggroLib.busy = false
+        a.ArmourType = s.kind
+        if s.staggered ~= (e.staggerOn == true) then
+            e.staggerOn = s.staggered
+            a["IsStaggered?"] = s.staggered             -- a staggered enemy drops health and ammo when it dies
+            if s.staggered then a:CrateStaggerFX(); a:PlayStaggerAnim() else a:StopStaggerAnim(); a:RemoveStaggerFX() end
+            E.stats.staggers = (E.stats.staggers or 0) + 1
+        end
+        if a["ShowingHealthBar?"] == true then a:SetHealthBar(); a:SetShieldBar(); a:SetStaggerBar() end
+    end
+
+    -- A dying enemy goes limp in the game; our copy, which has no movement and no controller, stayed on
+    -- its feet until it vanished (seen 2026-12-25).
+    local function fall(a)
+        a.Mesh:SetCollisionProfileName(FName("Ragdoll"), true)
+        a.Mesh:SetSimulatePhysics(true)
+    end
+
+    -- Our own hits: the marker and the sound at once, the number and the kill when the host has done
+    -- the sum. Nobody told a client's player about hits before 0.16.0.
+    local function showHits()
+        local me = localPlayer()
+        local fb, results = E.feedback, E.results
+        E.feedback, E.results = {}, {}
+        if not valid(me) then return end
+        for id, f in pairs(fb) do
+            local e = E.byId[id]
+            if e and valid(e.actor) and not e.dead then
+                local crit = f.dtype:find("_Crit", 1, true) ~= nil
+                me:HitenemyEvent(false, crit, false, f.dtype:find("Melee", 1, true) ~= nil)
+                local cls = f.dtype ~= "" and findClass(f.dtype)
+                if cls then e.actor:PlayDamageAudioEvent(cls:GetCDO(), false, crit, e.resist or 0) end
+            end
+        end
+        local pc = aggroLib.localController()
+        for _, r in ipairs(results) do
+            local e = E.byId[r.id]
+            if e and valid(e.actor) then
+                e.resist = r.resist
+                local at = e.actor:K2_GetActorLocation()
+                if valid(pc) and (at.X ~= 0 or at.Y ~= 0) then pc:CreateDamageNumber(at, r.n, r.crit, r.resist, r.element) end
+                if r.killed or r.broke or r.blast then me:HitenemyEvent(r.killed, r.crit, r.broke, false) end
+            end
+        end
+    end
+
     function E.clientOnAnim(id, op, a, b, path, section)
         if #E.clientAnims < 64 then table.insert(E.clientAnims, { id = id, op = op, a = a, b = b, path = path, section = section }) end
     end
@@ -732,6 +988,13 @@ function M.new(log, hud)
                         e.actor.Stage = math.floor(ev.a + 0.5)
                         e.actor:SpawnBossStageLoot()
                         log(string.format("enemies: boss mirror #%d, stage %d, loot dropped", ev.id, e.actor.Stage))
+                    elseif ev.op == ANIM_ELEMENT then
+                        -- only the icons on its health bar: a real stack would burn our copy here as well
+                        local bar = e.actor["As WBP Enemy Health Bar"]
+                        if valid(bar) and not e.boss then
+                            local kind = math.floor(ev.a + 0.5)
+                            if ev.b > 0.5 then bar:AddElementalUI(kind) else bar:RemoveAllStacksOfType(kind) end
+                        end
                     else
                         local m = loading.get(ev.path)
                         if valid(m) then
@@ -801,6 +1064,19 @@ function M.new(log, hud)
     -- Network loop: send the hit intents the damage hooks queued (reliable: a lost hit is a
     -- lost kill).
     function E.clientFlushHits(send)
+        if os.clock() >= (E.modsAt or 0) then
+            E.modsAt = os.clock() + MODS_EVERY
+            local me = localPlayer()
+            if valid(me) then
+                local m = { num(me, "VAR_CriticalMultiplier") or 1, num(me, "VAR_ElementalDamageMultiplier") or 1,
+                    num(me, "VAR_ElementalDurationAddition") or 0, me["VAR_AlwaysApplyElemental?"] == true and 1 or 0 }
+                local key = table.concat(m, " ")
+                if key ~= E.sentMods or os.clock() - (E.modsSentAt or 0) > MODS_AGAIN then
+                    E.sentMods, E.modsSentAt = key, os.clock()
+                    send("PLAYER_MODS", true, table.unpack(m))
+                end
+            end
+        end
         if #E.pendingHits == 0 then return end
         local hits = E.pendingHits
         E.pendingHits = {}
@@ -863,7 +1139,7 @@ function M.new(log, hud)
         pcall(function() actor.CharacterMovement:SetMovementMode(0, 0) end)
         local _, nStages = stages(actor)
         E.byId[p.id] = { actor = actor, path = p.path, samples = p.samples or {}, addr = actor:GetAddress(), name = nameOf(actor),
-            boss = nStages ~= nil, tries = p.tries or 0, madeAt = os.clock() }
+            boss = nStages ~= nil, tries = p.tries or 0, madeAt = os.clock(), status = p.status }
         if nStages then linkArena(actor) end
         E.stats.spawned = E.stats.spawned + 1
         log(string.format("enemies: client mirror #%d %s", p.id, p.path:match("([^.]+)$") or p.path))
@@ -918,6 +1194,13 @@ function M.new(log, hud)
                         pcall(hud.applyEnemyHealth, e.actor, { hp = hp, maxHp = e.hostMaxHp })
                     end
                 end
+                if e.status and not e.dead and not e.dieQueued then
+                    local okT, errT = pcall(applyStatus, e)
+                    if not okT and (E.stats.statusErrors or 0) < 5 then
+                        E.stats.statusErrors = (E.stats.statusErrors or 0) + 1
+                        log("enemies: status of mirror #" .. id .. " failed: " .. tostring(errT))
+                    end
+                end
                 if e.dieQueued and not e.dead then
                     e.dead = true
                     -- Co-op rule "everyone gets a copy" (user, 2026-11-05): the mirror drops loot in
@@ -933,8 +1216,17 @@ function M.new(log, hud)
                             e.actor.Stage = 0
                             linkArena(e.actor)
                         end
+                        E.looted[e.actor:GetAddress()] = nil
                         e.actor:InitiateDeathEvent(e.noDrops or not DROPS_ON_CLIENTS, false)
                     end)
+                    if ok and not e.boss then
+                        ok, err = pcall(function()
+                            -- the chance of a weapon mod: the game leaves it out for an enemy that no
+                            -- spawner owns, so clients never got one (0.15.0 and earlier)
+                            if not e.noDrops and DROPS_ON_CLIENTS and not E.looted[e.actor:GetAddress()] then e.actor:SpawnDropLoot() end
+                            fall(e.actor)
+                        end)
+                    end
                     log("enemies: mirror #" .. id .. " death " .. (ok and "played" or ("FAILED: " .. tostring(err))))
                 end
             end
@@ -947,13 +1239,18 @@ function M.new(log, hud)
                 if e.addr then E.mirrors[e.addr] = nil end
                 local s = e.samples and e.samples[#e.samples]
                 if s and (e.tries or 0) < RESPAWN_TRIES then
-                    table.insert(E.pendingSpawns, { id = id, path = e.path, x = s.X, y = s.Y, z = s.Z, yaw = s.Yaw, tries = (e.tries or 0) + 1 })
+                    table.insert(E.pendingSpawns, { id = id, path = e.path, x = s.X, y = s.Y, z = s.Z, yaw = s.Yaw, tries = (e.tries or 0) + 1, status = e.status })
                     E.stats.respawned = E.stats.respawned + 1
                     if E.stats.respawned <= 5 then log("enemies: mirror #" .. id .. " was gone, making it again") end
                 end
             end
         end
 
+        local okH, errH = pcall(showHits)
+        if not okH and (E.stats.hitErrors or 0) < 5 then
+            E.stats.hitErrors = (E.stats.hitErrors or 0) + 1
+            log("enemies: hit feedback failed: " .. tostring(errH))
+        end
         local okA, errA = pcall(replayAnims)
         if not okA then log("enemies: animation replay failed: " .. tostring(errA)) end
         local okS, errS = pcall(replayShots)

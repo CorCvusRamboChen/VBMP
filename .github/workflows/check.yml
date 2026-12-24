@@ -23,6 +23,8 @@ jobs:
         run: lua5.4 tools/ci/test_session.lua
       - name: A full room (four players, giving items)
         run: lua5.4 tools/ci/test_players.lua
+      - name: Friends and invitations
+        run: lua5.4 tools/ci/test_invites.lua
       - name: Link files (batching, half frames, bad messages)
         run: lua5.4 tools/ci/test_transport.lua
       - name: Assets that are still loading

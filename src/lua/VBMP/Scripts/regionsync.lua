@@ -30,6 +30,7 @@ local HOVER_MAX = 25
 -- A loading player spawns inside some region's sphere. That is where the save put them, not a team
 -- member walking ahead: announcing it teleported the host back to the joining client's spot.
 local QUIET_AFTER_LOAD = 10
+local WALKED = 3000
 local JOIN_FAR = 4000            -- a client that loaded this far from the host is brought to it
 M.HOST_AT = "@host"              -- region name of "this is where the host is" (session.lua, RESYNC)
 
@@ -44,6 +45,7 @@ function M.new(log, hud, localPlayer)
     local announced = {}           -- region key -> true
     local now = 0
     local quietUntil = 0
+    local loadedAt = nil           -- where the player stood first in this world
 
     local function keyOf(cls, x, y, z) return string.format("%s@%d,%d,%d", cls, grid(x), grid(y), grid(z)) end
 
@@ -63,8 +65,10 @@ function M.new(log, hud, localPlayer)
         local key = keyOf(cls, l.X, l.Y, l.Z)
         if announced[key] or #R.out >= 8 then return end
         announced[key] = true
-        if now < quietUntil then return end
         local p = me:K2_GetActorLocation()
+        -- quiet only for the spot the save put us at: who runs into the next region right after
+        -- loading is walking ahead like anybody else (four-player test 2026-12-25)
+        if now < quietUntil and (not loadedAt or (p.X - loadedAt.X) ^ 2 + (p.Y - loadedAt.Y) ^ 2 < WALKED * WALKED) then return end
         table.insert(R.out, { cls = cls, x = l.X, y = l.Y, z = l.Z, px = p.X, py = p.Y, pz = p.Z })
     end
 
@@ -82,7 +86,7 @@ function M.new(log, hud, localPlayer)
     -- New world (a level change, a new run): its regions have not been announced yet.
     function R.worldChanged()
         R.out, R.inbox, R.pending, R.hover, announced = {}, {}, nil, nil, {}
-        quietUntil = now + QUIET_AFTER_LOAD
+        quietUntil, loadedAt = now + QUIET_AFTER_LOAD, nil
     end
 
     local function distanceTo(x, y, z)
@@ -151,6 +155,10 @@ function M.new(log, hud, localPlayer)
         now = now + dt
         hookT = hookT + dt
         if hookT >= HOOK_EVERY then hookT = 0; tryHook() end
+        if not loadedAt and now < quietUntil then
+            local me = localPlayer()
+            if valid(me) then local l = me:K2_GetActorLocation(); loadedAt = { X = l.X, Y = l.Y } end
+        end
         local out = R.out
         R.out = {}
         for _, ev in ipairs(out) do

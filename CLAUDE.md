@@ -67,6 +67,7 @@
 - **玩家的死亡规则**（2026-12-24，`research/phase5-01-maturity.md` 1.7）：致命一击只把血降到 0 并设 `IsOneHit?`；带着这个标记再挨一下就死，**不经过** `DealDamageToPlayer`，`Debug_GodMode` 也挡不住。要保护玩家就清掉标记、血量设 1，并关 `bCanBeDamaged`。测试时保护玩家用 `bCanBeDamaged = false`，不要用 `Debug_GodMode`（倒地模块在用）
 - **boss**：`Stage` 是倒数的（2 → 1 → 0），每个阶段结束血量都 ≤ 0；死亡只看 `Alive?`。boss 场地打完是 `BossDefeated` → `OpenHatchAndSave`，从不调用 `StrongholdCompleted`、不设 `Completed?`。过场动画会往关卡和敌人池里放没有控制器、没有碰撞的假 boss
 - **新关卡的任务、商店、宝箱是随机抽的，没有种子**，结果要等下一次 `MasterSave()` 才进存档（`ObjectSaveData`）。发世界给别人前要等 `GM.HasGeneratedPlayerWorld?` 为真、角色的背包装好，再 `MasterSave()`；角色还没装好时存档会清空背包（`research/phase5-03-four-players.md`）
+- **敌人的 `As CH Lima Character` 既是它追的人，也是它受伤时给谁命中反馈、用谁的加成**（2026-12-25，`research/phase5-03-four-players.md`）：为空时伤害是 0；替别人结算伤害要临时换成那个人再还回去（`enemies.lua` 的 `withShooter`）。带护盾的敌人免疫伤害，要近战打破
 - **让敌人死亡用 `InitiateDeathEvent(BypassDrops, FromMelee)`**，不要用 `DeathEvent`（只播效果，敌人还站着）
 - **存档落盘是异步的**：`MasterSave()` / `SaveGameData(false)` 返回后约 0.2 秒文件才更新，要等文件内容变了再读
 - **同名关卡重开**：死亡界面"继续"载入的还是同一个关卡名；判断世界换没换用 `localState.world`（`main.lua` 的 `worldGen`）
@@ -77,12 +78,12 @@
 - **撤离任务**（2026-11-13，`research/phase4-09-extraction.md`）：`PlayerInZone` 每调用一次多一个上传计时器（不是幂等的）；任务失败时也会调用 `StrongholdCompleted`，`Failed?` 在之后才设上，所以判断成败要延后再看；客户端删掉撤离任务刚刷出的敌人会崩，要先 `StopSpawner`；用 `K2_SetActorLocation` 传送不一定触发区域进出的重叠事件，判断在不在区域里用距离；同一个世界里手动生成第二套撤离任务会关联不上，测试要重启
 - **队友化身**（2026-11-12，`research/phase4-08-avatars.md`）：每个 `CH_LimaCharacter_C` 都会建自己的可见 HUD（`PlayerIcons`、`MissionHUD`），盖在本地 HUD 上，生成的化身 / 替身要折叠它们。武器子 Actor 的 `GetOwner()` 为空，判断"是不是我的枪"要和 `CurrentlyEquipedWeapon` 比地址。注入开火用 `IA_Shoot`（`IA_Fire` 不开枪），hook 每颗子弹用 `BP_Weapon_Base_C:FireProjectile`
 - **背包**：`InventorySlots` 是数组，`DestroyTile(0, 序号)` 删、`AddToInventory(资源, 0)` 加，`AddCurrency(±n, 0)` 改信用币。背包开着时加进去的东西会丢，它关闭时写回自己那份
-- **打开背包（I）或地图（M）时，控制器的 Pawn 是地下的地图镜头 `CH_MapViewCamera_C`**，不是玩家（2026-12-24，真实按键实测）：本地玩家一律用 `aggro.localPlayer()`，不要直接读 `pc().Pawn`。`TransitionOutMap()` 把控制权还给角色
+- **打开背包（I）或地图（M）时，控制器的 Pawn 是地下的地图镜头 `CH_MapViewCamera_C`；过场动画时是 `BP_CinematicCamera_C`**，都不是玩家（2026-12-24 真实按键实测；2026-12-25 把过场镜头写进敌人，房主崩溃）：本地玩家一律用 `aggro.localPlayer()`，不要直接读 `pc().Pawn`。`TransitionOutMap()` 把控制权还给角色
 - **原版画风的界面**（2026-12-24，`research/phase5-02-native-ui.md`）：用 `gameui.lua`（空白屏幕压进 `MenuStack`、`WBP_BasicButton_C` 按钮）。主菜单的"继续"被别的屏幕盖住时不会往下走，要先退掉上面的屏幕（`gameui.playMenu()`）。换关前必须关掉自己的屏幕，它跨关卡不销毁
 - **游戏没有躺倒 / 爬行动画**：倒地是把游侠模型放倒（Roll 80）加踉跄动画；自己视角改 `CameraLagRoot` 的相对 Z 和 `CameraAdditionalRoll`；禁用动作用 `MASTER_Can…?`
 - **双开自测（推荐）**：`.\tools\dualtest-start.ps1 -SaveSlot <名字> -Join`（约 40 秒，先备份存档再部署、启动两个游戏并加入）；`tools/gx.sh [-l N] A x.lua B '代码'` 在两个游戏里跑 Lua（1.5–3 秒，每次每边只能一段）；`tools/remote/freeze.ps1` 冻结一边模拟断线（超时 45 秒）；`tools/remote/send_key.ps1` 只往一个测试窗口发真实按键（Esc、I、M、按住 E）；`tools/remote/dual_stop.ps1 -Restore <存档槽>` 只关自己启动的游戏并恢复存档
 - **四开自测**：`dualtest-start.ps1 … -Extra 2` 多开两个无画面的游戏 C、D（`-nullrhi`，各约 1 GB 内存，不占显卡；UMG 动画在里面不走，VBDev 替它按"继续"）。gaming PC 的 CPU 被别的程序占满时，低优先级的测试游戏会卡住几十秒甚至掉线，先看 CPU 再下结论
-- **离线测试**：`tools/ci/test_{codec,session,transport,players}.lua`、`test_steam_helper.ps1`（CI 也跑），改会话 / 协议前后都要跑
+- **离线测试**：`tools/ci/test_{codec,session,transport,players,invites}.lua`、`test_steam_helper.ps1`（CI 也跑），改会话 / 协议前后都要跑
 - **自测**：`tools/selftest-start.ps1` 启动游戏并点"继续"（从不点"新游戏"），`tools/dev.ps1` 在游戏里执行 Lua 和截图（需要启用 VBDev）。测试前先存档槽，测完恢复。**不要从 ssh 直接运行 `steam.exe`**，游戏要通过 `launch_game.ps1`（一次性计划任务）在用户桌面里启动
 
 ## 目录

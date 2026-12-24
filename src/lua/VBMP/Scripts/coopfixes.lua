@@ -32,7 +32,7 @@ function M.new(log)
                 if okGet and type(v) == "number" and math.abs(v - 1) > 0.001 then
                     local okSet = pcall(function() value:set(1.0) end)
                     C.stats.dilationsBlocked = C.stats.dilationsBlocked + 1
-                    if C.stats.dilationsBlocked <= 20 then
+                    if C.stats.dilationsBlocked <= 3 then
                         log(string.format("coop: global slow motion %.3f kept at 1 (%s)", v, okSet and "ok" or "set FAILED"))
                     end
                 end

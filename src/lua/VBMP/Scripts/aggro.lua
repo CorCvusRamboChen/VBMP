@@ -72,21 +72,32 @@ end
 -- ground (CH_MapViewCamera_C; its LimaCharacter is the player). Taken for the player, everyone who
 -- opened the backpack vanished for the teammates, and nothing kept them from dying (real key
 -- presses, dual test 2026-12-24).
+-- In a cutscene it is BP_CinematicCamera_C, with the same reference: taken for the player it was
+-- written into an enemy, and the game crashed calling the player's functions on it (four-player test
+-- 2026-12-25). So nothing but the player's own class is ever returned.
 local MAP_CAMERA = "CH_MapViewCamera_C"
+local PLAYER = "CH_LimaCharacter_C"
+local function className(o)
+    local c = valid(o) and o:GetClass()
+    return valid(c) and c:GetFName():ToString() or nil
+end
 local function mapCamera(pc)
     local p = pc.Pawn
     if not valid(p) then return nil end
-    local c = p:GetClass()
-    return valid(c) and c:GetFName():ToString() == MAP_CAMERA, p
+    return className(p) == MAP_CAMERA, p
 end
 
 function M.localPlayer()
     local pc = M.localController()
     if not valid(pc) then return nil end
-    local ok, isMap, p = pcall(mapCamera, pc)
-    if not ok or not valid(p) then return nil end
-    if isMap then p = p.LimaCharacter end
-    return valid(p) and p or nil
+    local ok, me = pcall(function()
+        local p = pc.Pawn
+        local name = className(p)
+        if name == PLAYER or not name then return p end
+        p = p.LimaCharacter                      -- a camera (anything without it gives a TrivialObject)
+        return className(p) == PLAYER and p or nil
+    end)
+    return ok and valid(me) and me or nil
 end
 
 -- Close the backpack / map and give the controller back to the player. Not from a hook.

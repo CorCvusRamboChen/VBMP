@@ -163,10 +163,10 @@ function M.new(log)
         table.insert(D.inbox, { kind = "hit", name = name, x = x, y = y, z = z, dmg = dmg, dtype = dtype, dir = { X = dx, Y = dy, Z = dz } })
     end
 
-    function D.onRadial(kind, x, y, z, base, min, inner, outer, falloff, full, channel, dtype)
+    function D.onRadial(kind, x, y, z, base, min, inner, outer, falloff, full, channel, dtype, from)
         if #D.inbox >= MAX_QUEUE then return end
         table.insert(D.inbox, { kind = "radial", rk = kind, x = x, y = y, z = z, base = base, min = min, inner = inner,
-            outer = outer, falloff = falloff, full = full, channel = channel, dtype = dtype })
+            outer = outer, falloff = falloff, full = full, channel = channel, dtype = dtype, from = from })
     end
 
     local function findDestructible(ev)
@@ -212,7 +212,9 @@ function M.new(log)
         if shield then me.bCanBeDamaged = false end
         local pc = (D.role == "host") and aggro.localController() or nil
         applying = true
-        local ok, err = pcall(function()
+        -- a client's explosion hits as that client (enemies.lua: its bonuses, its hit markers)
+        local as = D.role == "host" and ev.from and D.withShooter or function(_, fn) return pcall(fn) end
+        local ok, err = as(ev.from, function()
             local o = { X = ev.x, Y = ev.y, Z = ev.z }
             if ev.rk == 1 then
                 gs:ApplyRadialDamageWithFalloff(world, ev.base, ev.min, o, ev.inner, ev.outer, ev.falloff, dt, {}, nil, pc, ev.channel)

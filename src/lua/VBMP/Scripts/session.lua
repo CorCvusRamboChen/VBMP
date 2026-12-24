@@ -18,7 +18,7 @@ local T = codec.T
 
 local M = {}
 
-M.MOD_BUILD = 13                 -- bump when the protocol or sync behaviour changes (2: 0.3.0, messages 12-26; 3: 0.6.0, STORY 27; 4: 0.7.0, REGION 28, TRAV 29; 5: 0.8.0, MISSION 30; 6: 0.9.0, PLAYER_GEAR 31, PLAYER_FIRE 32; 7: 0.10.0, LOG_REQ 33, LOG_CHUNK 34, backpack copied on join; 8: 0.11.0, BOSS_BAR 35; 9: 0.12.0, MISSION codes 3-5 for extractions; 10: 0.13.0, ABILITY 36; 11: 0.14.0, RESYNC 37, ENEMY_ANIM 38, GAME_INFO 39, MISSION code 7; 12: 0.15.0, REVIVING 41, MARK 42; 13: 0.16.0, WELCOME with the player's id, ROSTER 43, SAY 44, GIVE 45, GIVE_REPLY 46)
+M.MOD_BUILD = 13                 -- bump when the protocol or sync behaviour changes (2: 0.3.0, messages 12-26; 3: 0.6.0, STORY 27; 4: 0.7.0, REGION 28, TRAV 29; 5: 0.8.0, MISSION 30; 6: 0.9.0, PLAYER_GEAR 31, PLAYER_FIRE 32; 7: 0.10.0, LOG_REQ 33, LOG_CHUNK 34, backpack copied on join; 8: 0.11.0, BOSS_BAR 35; 9: 0.12.0, MISSION codes 3-5 for extractions; 10: 0.13.0, ABILITY 36; 11: 0.14.0, RESYNC 37, ENEMY_ANIM 38, GAME_INFO 39, MISSION code 7; 12: 0.15.0, REVIVING 41, MARK 42; 13: 0.16.0, WELCOME with the player's id, ROSTER 43, SAY 44, GIVE 45, GIVE_REPLY 46, ENEMY_STATUS 47, HIT_RESULT 48, PLAYER_MODS 49)
 local SEND_RATE = 1 / 30
 local HELLO_EVERY = 1.0
 local HELLO_GIVE_UP = 30.0
@@ -44,6 +44,7 @@ local SYNC_AGAIN_MAX = 5        -- ... and how many per world
 -- the world the client was about to leave, and lost.
 local WORLD_KINDS = {}
 for _, k in ipairs({ "ENEMY_SPAWN", "ENEMY_STATE", "ENEMY_DESPAWN", "ENEMY_DEATH", "ENEMY_SHOT", "ENEMY_ANIM", "ENEMY_HIT",
+    "ENEMY_STATUS", "HIT_RESULT",
     "DST_BREAK", "DST_HIT", "RADIAL", "PLAYER_HIT", "INTERACT", "STORY", "REGION", "MISSION", "BOSS_BAR", "ABILITY",
     "PLAYER_FIRE" }) do WORLD_KINDS[T[k]] = true end
 
@@ -635,24 +636,28 @@ function M.new(opts)
             dragItems[sender] = a
             relay(sender, bytes, true)
         elseif kind == T.ENEMY_SPAWN or kind == T.ENEMY_STATE or kind == T.ENEMY_DESPAWN or kind == T.ENEMY_DEATH
-            or kind == T.ENEMY_SHOT or kind == T.ENEMY_ANIM then
+            or kind == T.ENEMY_SHOT or kind == T.ENEMY_ANIM or kind == T.ENEMY_STATUS or kind == T.HIT_RESULT then
             if S.mode ~= "client" or sender ~= S.hostId or not enemies then return end
             if kind == T.ENEMY_SPAWN then enemies.clientOnSpawn(a, b, c, d, e, f)
             elseif kind == T.ENEMY_STATE then enemies.clientOnState(S.now, a, b, c, d, e, f, g)
             elseif kind == T.ENEMY_DEATH then enemies.clientOnDeath(a, b)
             elseif kind == T.ENEMY_SHOT then enemies.clientOnShot(a, b, c, d, e, f, g)
             elseif kind == T.ENEMY_ANIM then enemies.clientOnAnim(a, b, c, d, e, f)
+            elseif kind == T.ENEMY_STATUS then enemies.clientOnStatus(a, b, c, d, e, f, g, h, i, j)
+            elseif kind == T.HIT_RESULT then enemies.clientOnHitResult(a, b, c, d, e)
             else enemies.clientOnDespawn(a) end
         elseif kind == T.ENEMY_HIT then
             -- client hit intent: the host applies it through the game's own damage path
             if S.mode ~= "host" or not knownPeer(sender) or not enemies then return end
             enemies.hostOnHit(sender, a, b, c, d, e, f, g)
+        elseif kind == T.PLAYER_MODS then
+            if S.mode == "host" and knownPeer(sender) and enemies then enemies.hostOnMods(sender, a, b, c, d) end
         elseif kind == T.DST_HIT then
             if damagesync and S.mode == "host" and knownPeer(sender) then damagesync.onHit(a, b, c, d, e, f, g, h, i) end
         elseif kind == T.RADIAL then
             if not damagesync then return end
             if (S.mode == "host" and knownPeer(sender)) or (S.mode == "client" and sender == S.hostId) then
-                damagesync.onRadial(a, b, c, d, e, f, g, h, i, j, k, l)
+                damagesync.onRadial(a, b, c, d, e, f, g, h, i, j, k, l, S.mode == "host" and sender or nil)
             end
         elseif kind == T.PLAYER_HIT then
             if damagesync and S.mode == "client" and sender == S.hostId then damagesync.onPlayerHit(a) end
