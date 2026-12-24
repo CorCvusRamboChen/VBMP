@@ -31,13 +31,19 @@ local BODY_OVERLAY = "/Game/ElementalOverlays/Ice/BaseMaterial/M_IceOverlay2.M_I
 local ANIM_DIR = "/Game/ProjectLima/Animations/AnimationExports/Enemies/Ranger/AS_ENM_Ranger_"
 local ANIMS = { "Idle", "Walk_F", "Walk_B", "Walk_L", "Walk_R", "Run_F", "Run_B", "Run_L", "Run_R",
     "Run_FL", "Run_FR", "Run_BL", "Run_BR", "Fall_Loop_Up", "Fall_Loop_Down", "Attack_Primary",
-    "Stagger_Loop" }             -- the last one: downed, waiting for a revive
+    "Stagger_Start", "Stagger_Loop", "Stagger_End" }     -- hit hard, downed, back on their feet
+-- Downed: there is no clip of a Ranger on the ground (or of any figure this size, 2026-12-24), so
+-- the body falls over by code: tilted forward about its feet while Stagger_Start plays, lying on
+-- the ground with Stagger_Loop, back up with Stagger_End.
+local LIE_ROLL, LIE_UP, LIE_BACK = 80, 25, 85      -- degrees, units off the ground, units moved back
+local FALL_TIME, RISE_TIME = 0.6, 0.8              -- s; about as long as the two clips
+local CRAWL_SPEED = 25
 local WALK_SPEED, RUN_SPEED, AIR_SPEED = 40, 330, 300     -- units / s
 local NEAR_HIDE = 150             -- a body inside us is hidden (we load the same save spot)
 local FALLBACK_MESH = "/Engine/BasicShapes/Cylinder.Cylinder"
 local MOVABLE = 2                -- EComponentMobility::Movable
-local TEXT_CENTER = 1            -- EHorizTextAligment::EHTA_Center
 local IDENTITY = { Rotation = { X = 0, Y = 0, Z = 0, W = 1 }, Translation = { X = 0, Y = 0, Z = 0 }, Scale3D = { X = 1, Y = 1, Z = 1 } }
+local NAME_HEIGHT, NAME_LYING = 245, 90     -- where the HUD writes the name: units above the feet
 
 local function valid(o) return o ~= nil and o:IsValid() end
 
@@ -61,19 +67,6 @@ function M.new(log)
         local deferred = statics:BeginDeferredActorSpawnFromClass(world, cls, xf, 1, nil, 0)
         if not valid(deferred) then return nil end
         return statics:FinishSpawningActor(deferred, xf, 0)
-    end
-
-    local function addNameTag(actor, name)
-        local cls = StaticFindObject("/Script/Engine.TextRenderComponent")
-        local ok, comp = pcall(function() return actor:AddComponentByClass(cls, false, IDENTITY, false) end)
-        if not ok or not valid(comp) then log("name tag failed: " .. tostring(comp)); return nil end
-        pcall(function()
-            comp:SetText(FText(name))
-            comp:SetWorldSize(28)
-            comp:SetHorizontalAlignment(TEXT_CENTER)
-            comp:K2_SetRelativeLocation({ X = 0, Y = 0, Z = 205 }, false, {}, true)
-        end)
-        return comp
     end
 
     -- Every side: a streaming source keeps the remote player's surroundings loaded (the host
@@ -141,7 +134,6 @@ function M.new(log)
             peer.kind = "cylinder"
         end
         actor:SetActorEnableCollision(false)
-        peer.tag = addNameTag(actor, peer.name or "?")
         addHostExtras(actor)
         log(string.format("puppet for %s (%s): %s", peer.name or "?", peer.kind, actor:GetFullName()))
         return actor
@@ -150,7 +142,6 @@ function M.new(log)
     local function peerOf(id)
         local p = P.peers[id]
         if not p then
-            -- ASCII default: TextRenderComponent's engine font may not cover CJK.
             p = { id = id, samples = {}, name = "Player" .. tostring(id):sub(-4), level = nil }
             P.peers[id] = p
         end
@@ -160,7 +151,6 @@ function M.new(log)
     function P.setName(id, name)
         local p = peerOf(id)
         p.name = name
-        if valid(p.tag) then pcall(function() p.tag:SetText(FText(name)) end) end
     end
 
     function P.setDowned(id, downed) peerOf(id).downed = downed end
@@ -193,7 +183,8 @@ function M.new(log)
     -- invisible for the rest of the run (dual test 2026-12-24). Do not touch them, just forget them.
     function P.worldChanged()
         for _, p in pairs(P.peers) do
-            p.actor, p.tag, p.wantSpawn, p.anim, p.animError = nil, nil, nil, nil, nil
+            p.actor, p.wantSpawn, p.anim, p.animError = nil, nil, nil, nil
+            p.lie, p.lieAt, p.wasDowned, p.clipUntil = nil, nil, nil, nil
             p.bodyShown, p.avatarUp = false, false
         end
     end
@@ -246,8 +237,15 @@ function M.new(log)
         end
         local speed = math.sqrt(vx * vx + vy * vy)
         local want
+        local down = p.downed == true
+        if down ~= (p.wasDowned or false) then
+            p.wasDowned = down
+            p.clipUntil = now + (down and FALL_TIME or RISE_TIME)
+        end
+        local turning = p.clipUntil and now < p.clipUntil      -- falling or getting up
         -- a shot from this teammate (avatars.lua sets fireTicks) shows as the Ranger's own attack clip
-        if p.downed then want = "Stagger_Loop"
+        if turning then want = down and "Stagger_Start" or "Stagger_End"
+        elseif down then want = speed > CRAWL_SPEED and "Walk_F" or "Stagger_Loop"
         elseif (p.fireTicks or 0) > 0 then
             p.fireTicks = p.fireTicks - 1
             want = "Attack_Primary"
@@ -271,7 +269,7 @@ function M.new(log)
             local a = clip(want)
             if a then
                 p.anim = want
-                p.actor.SkeletalMeshComponent:PlayAnimation(a, true)
+                p.actor.SkeletalMeshComponent:PlayAnimation(a, not turning)
                 P.clipChanges = (P.clipChanges or 0) + 1
                 if P.clipChanges <= 20 then
                     log(string.format("puppet body %s: %s (%.0f u/s)", tostring(p.name), want, speed))
@@ -288,6 +286,18 @@ function M.new(log)
                 if not ok and not p.animError then p.animError = true; log("puppet body animation failed: " .. tostring(err)) end
             end
         end
+    end
+
+    -- 0 standing .. 1 on the ground, moved a little every frame (avatars.lua lowers the gun with it)
+    local function lieStep(p, now)
+        local dt = math.max(0, math.min(now - (p.lieAt or now), 0.1))
+        p.lieAt = now
+        local goal = p.downed and 1 or 0
+        local l = p.lie or goal                                -- first sight of them: no fall to show
+        if l < goal then l = math.min(goal, l + dt / FALL_TIME)
+        elseif l > goal then l = math.max(goal, l - dt / RISE_TIME) end
+        p.lie = l
+        return l * l * (3 - 2 * l)
     end
 
     -- Per-frame, from the ReceiveTick hook: only moves puppets that already exist.
@@ -319,10 +329,14 @@ function M.new(log)
                             if c:IsVisible() ~= want then c:SetVisibility(want, false) end
                         end)
                     end
-                    p.actor:K2_SetActorLocationAndRotation({ X = s.X, Y = s.Y, Z = z }, { Pitch = 0, Yaw = yaw, Roll = 0 }, false, {}, true)
-                    if valid(p.tag) and ctx.cameraYaw then
-                        p.tag:K2_SetWorldRotation({ Pitch = 0, Yaw = ctx.cameraYaw + 180, Roll = 0 }, false, {}, true)
+                    local x, y = s.X, s.Y
+                    local lie = p.kind == "body" and lieStep(p, ctx.now) or 0
+                    if lie > 0 then
+                        local a = math.rad(s.Yaw)
+                        x, y, z = x - math.cos(a) * LIE_BACK * lie, y - math.sin(a) * LIE_BACK * lie, z + LIE_UP * lie
                     end
+                    p.actor:K2_SetActorLocationAndRotation({ X = x, Y = y, Z = z }, { Pitch = 0, Yaw = yaw, Roll = LIE_ROLL * lie }, false, {}, true)
+                    p.nameAt = { X = s.X, Y = s.Y, Z = s.Z - ctx.halfHeight + NAME_HEIGHT + (NAME_LYING - NAME_HEIGHT) * lie }
                     p.stale = (ctx.now - p.samples[#p.samples].t) > MAX_EXTRAPOLATE + INTERP_DELAY
                 end
             elseif valid(p.actor) then

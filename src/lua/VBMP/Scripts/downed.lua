@@ -31,6 +31,15 @@ local DOWNED_SPEED = 150
 local LAST_STAND = 1           -- health in the last stand
 local HEALED = 5               -- above this the last stand is over
 local DIE_EVERY, DIE_TRIES = 0.5, 20
+-- Down on the ground, as we see it ourselves (2026-12-24): CameraLagRoot carries the camera and is
+-- the only one the game does not set again every tick; CameraAdditionalRoll tilts the view.
+local EYES, TILT = 60, 14      -- units above the ground, degrees
+local FALL_TIME, RISE_TIME = 0.6, 0.8
+local STANDING = 90            -- a smaller half height than this: crouched (45 instead of 96)
+-- What a player on the ground cannot do; shooting, aiming and crawling stay (docs/coop-rules.md).
+local OFF = { "MASTER_CanJump?", "MASTER_CanSprint?", "MASTER_CanDash?", "MASTER_CanGrapple?", "MASTER_CanCrouch?",
+    "MASTER_CanMelee?", "MASTER_CanUseAbility?", "MASTER_CanUseGrenade?", "MASTER_CanThrow?" }
+local TELL_EVERY = 0.2         -- s between two REVIVING messages
 
 local function valid(o) return type(o) == "userdata" and o:IsValid() end
 
@@ -46,6 +55,11 @@ function M.new(log, hud)
     local savedSpeed = nil
     local reviving = {}         -- teammate id -> seconds spent next to them
     local myPawn = nil          -- object name of the pawn the state above belongs to
+    local view = 0              -- 0 standing .. 1 on the ground
+    local off = nil             -- { switch = its value before } while down
+    local offIn = 0
+    local helper = nil          -- { name, progress, left } the teammate reviving us
+    local telling, tellIn = nil, 0      -- the one we are reviving has been told so
     local function H(fn, ...) if hud and hud[fn] then pcall(hud[fn], ...) end end
 
     local function health(p)
@@ -104,12 +118,47 @@ function M.new(log, hud)
         end)
     end
 
+    local function setSwitches(p, down)
+        if down then
+            off = off or {}
+            for _, k in ipairs(OFF) do
+                pcall(function()
+                    if p[k] == true then
+                        off[k] = true
+                        p[k] = false
+                    end
+                end)
+            end
+        elseif off then
+            for k in pairs(off) do pcall(function() p[k] = true end) end
+            off = nil
+        end
+    end
+
+    -- The camera goes down to the ground and comes back up. Runs until it is all the way up again.
+    local function viewTick(p, dt)
+        local goal = D.downed and 1 or 0
+        if view == goal and goal == 0 then return end
+        if view < goal then view = math.min(goal, view + dt / FALL_TIME)
+        elseif view > goal then view = math.max(goal, view - dt / RISE_TIME) end
+        local e = view * view * (3 - 2 * view)
+        local ok, err = pcall(function()
+            local up = p.StandingCameraZOffset
+            local low = EYES - p.CapsuleComponent:GetScaledCapsuleHalfHeight()
+            p.CameraLagRoot:K2_SetRelativeLocation({ X = 0, Y = 0, Z = up + (low - up) * e }, false, {}, true)
+            p.CameraAdditionalRoll = TILT * e
+        end)
+        if not ok and not D.viewFailed then D.viewFailed = true; log("downed: view: " .. tostring(err)) end
+    end
+
     local function getUp(p, heal)
         D.downed, pending = false, false
+        helper = nil
         if valid(p) then
             p.Debug_GodMode = false
             p.bCanBeDamaged = true
             setSpeed(p, nil)
+            setSwitches(p, false)
             if heal then
                 lastStand = false
                 p["IsOneHit?"] = false                  -- or the next scratch would kill for real
@@ -127,6 +176,11 @@ function M.new(log, hud)
         getUp(aggro.localPlayer(), true)
         log("downed: revived by " .. tostring(byName))
         H("notify", "被 " .. tostring(byName) .. " 救起")
+    end
+
+    -- A teammate holds the revive key next to us: percent done, 0 = let go.
+    function D.onReviving(byName, percent)
+        helper = D.downed and percent > 0 and { name = tostring(byName), progress = percent / 100, left = 1 } or nil
     end
 
     local function die(me, why)
@@ -179,7 +233,11 @@ function M.new(log, hud)
     end
 
     -- A new world means a new character, whatever its name.
-    function D.worldChanged() myPawn = nil; lastStand, dying, dead, wiped = false, nil, false, false end
+    function D.worldChanged()
+        myPawn = nil
+        lastStand, dying, dead, wiped = false, nil, false, false
+        view, off, helper = 0, nil, nil
+    end
 
     -- Network loop. ctx.teammates = { [id] = { name, pos, downed } } (same level),
     -- ctx.sendRevive(id), ctx.isHost, ctx.sendWipe().
@@ -205,6 +263,7 @@ function M.new(log, hud)
                 log("downed: new character, no longer down")
             end
             myPawn, savedSpeed = pawn, nil
+            view, off, helper = 0, nil, nil
             lastStand, dying, dead = false, nil, false
         end
         if dying then dieTick(me, dt) end
@@ -229,7 +288,10 @@ function M.new(log, hud)
         if pending and not D.downed then
             D.downed = true
             D.stats.downs = D.stats.downs + 1
+            pcall(aggro.closeBackpack)
             setSpeed(me, DOWNED_SPEED)
+            pcall(function() if me.CapsuleComponent:GetScaledCapsuleHalfHeight() < STANDING then me:EndCrouch() end end)
+            offIn = 0
             H("setLocalDown", {})
             log("downed: down, waiting for a teammate")
         end
@@ -243,10 +305,19 @@ function M.new(log, hud)
             me.bCanBeDamaged = false          -- the engine's own switch: hits do not even arrive
             local hp = health(me)
             if hp and hp <= 0.05 then me.Health = LAST_STAND end
+            offIn = offIn - dt                -- again and again: the game sets them for its own reasons too
+            if offIn <= 0 then offIn = 0.25; setSwitches(me, true) end
+            if helper then
+                helper.left = helper.left - dt
+                helper.progress = math.min(1, helper.progress + dt / REVIVE_TIME)     -- between two messages
+                if helper.left <= 0 then helper = nil end
+            end
+            H("setLocalDown", helper and { reviver = helper.name, progress = helper.progress } or {})
             -- Rule (docs/coop-rules.md): the run only fails when the whole team is down. The host
             -- sees everyone's flag; nobody left in the session also means death.
             if not D.active then die(me, "no teammate left") end
         end
+        viewTick(me, dt)
         -- Also when one of us is already dead (fell out of the world): the other must not wait forever.
         if ctx.isHost and D.active and allDown and D.isDown() then
             if not wiped then
@@ -259,7 +330,7 @@ function M.new(log, hud)
         end
 
         -- Reviving teammates: hold interact next to a downed one for REVIVE_TIME seconds.
-        local action, hint = nil, nil
+        local action, hint, helping = nil, nil, nil
         if not D.isDown() then
             local l = me:K2_GetActorLocation()
             local held = holding()
@@ -268,6 +339,7 @@ function M.new(log, hud)
                     if held then
                         reviving[id] = (reviving[id] or 0) + dt
                         action = { name = t.name, progress = math.min(1, reviving[id] / REVIVE_TIME) }
+                        helping = id
                         if reviving[id] >= REVIVE_TIME then
                             ctx.sendRevive(id)
                             D.stats.revives = D.stats.revives + 1
@@ -283,15 +355,24 @@ function M.new(log, hud)
                 end
             end
         end
+        -- They see who is helping and how far it is.
+        tellIn = tellIn - dt
+        if telling and telling ~= helping then ctx.sendReviving(telling, 0); telling = nil end
+        if helping and tellIn <= 0 then
+            tellIn, telling = TELL_EVERY, helping
+            ctx.sendReviving(helping, math.max(1, math.floor(action.progress * 100)))
+        end
         if action then H("setReviveAction", action.name, action.progress) else H("setReviveAction", nil) end
         H("setReviveHint", (not action) and hint or nil)
     end
 
     -- Session over: never leave the player invulnerable.
     function D.clear()
-        if D.downed or pending then getUp(aggro.localPlayer(), false) end
+        local me = aggro.localPlayer()
+        if D.downed or pending then getUp(me, false) end
+        if view > 0 and valid(me) then viewTick(me, 10) end        -- nobody calls D.tick any more: up at once
         D.active = false
-        reviving = {}
+        reviving, telling = {}, nil
     end
 
     return D

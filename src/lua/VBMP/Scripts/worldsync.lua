@@ -207,12 +207,7 @@ function M.new(log)
                 console("open " .. MENU)
             end
         elseif W.phase == "continue" then
-            -- the play menu on screen (an older instance can still exist)
-            local menu = nil
-            for _, w in ipairs(FindAllOf("WBP_PlayMenu_C") or {}) do
-                local ok, shown = pcall(function() return w:IsInViewport() end)
-                if valid(w) and (menu == nil or (ok and shown)) then menu = w end
-            end
+            local menu = require("gameui").playMenu()
             local gi = FindFirstOf("GI_LimaGameInstance_C")
             if valid(menu) and valid(gi) then
                 gi.SlotName = CLIENT_SLOT

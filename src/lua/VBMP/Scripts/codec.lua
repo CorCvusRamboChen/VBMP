@@ -67,6 +67,8 @@ M.T = {
     ENEMY_ANIM = 38,    -- "<I4Bffs2s1" host -> clients: net id, 1 montage (a rate, b start) / 2 boss attack
                         --              (a number), montage path, section (enemies.lua)
     GAME_INFO = 39,     -- "<s1s1"      both ways after a join: Steam build id of the game, VBMP version
+    REVIVING = 41,      -- "<i8B"       that player is being revived by the sender: percent done, 0 = stopped
+    MARK = 42,          -- "<fffB"      the sender points at a place: x, y, z, kind (0 place, 1 enemy) (mark.lua)
     REJOIN = 40,        -- ""           host -> a client it dropped that still sends: say HELLO again
     ABILITY = 36,       -- "<s1fffffffff" a player's grenade / ability actor: kind, location, rotation, velocity (abilities.lua)
 }
@@ -115,6 +117,8 @@ local BODY = {
     [M.T.ENEMY_ANIM] = "<I4Bffs2s1",
     [M.T.GAME_INFO] = "<s1s1",
     [M.T.REJOIN] = "",
+    [M.T.REVIVING] = "<i8B",
+    [M.T.MARK] = "<fffB",
 }
 
 -- s1 strings hold at most 255 bytes.

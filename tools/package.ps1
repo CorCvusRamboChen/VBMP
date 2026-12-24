@@ -29,7 +29,8 @@ $ue = Join-Path $win64 'ue4ss'
 # Settings: keep the log console visible for the test builds.
 $ini = Join-Path $ue 'UE4SS-settings.ini'
 $t = Get-Content $ini -Raw
-$t = $t -replace '(?m)^ConsoleEnabled = 0', 'ConsoleEnabled = 1'
+# no console window beside the game; UE4SS.log is written either way
+$t = $t -replace '(?m)^(ConsoleEnabled|GuiConsoleEnabled|GuiConsoleVisible) = 1', '$1 = 0'
 [IO.File]::WriteAllText($ini, $t)
 
 foreach ($m in 'VBMP', 'VBTools') { Copy-Item (Join-Path $root "src\lua\$m") (Join-Path $ue 'Mods') -Recurse }
@@ -39,12 +40,12 @@ foreach ($m in 'VBMP', 'VBTools') { Copy-Item (Join-Path $root "src\lua\$m") (Jo
 $mods = @(
     'CheatManagerEnablerMod : 1', 'ConsoleCommandsMod : 1', 'ConsoleEnablerMod : 1', 'SplitScreenMod : 0',
     'LineTraceMod : 0', 'BPML_GenericFunctions : 1', 'BPModLoaderMod : 1', 'VBMP : 1', 'VBTools : 1', '',
-    '; Built-in keybinds, do not move up!', 'Keybinds : 1'
+    '; Built-in keybinds, do not move up!', 'Keybinds : 0'
 )
 [IO.File]::WriteAllText((Join-Path $ue 'Mods\mods.txt'), ($mods -join "`r`n") + "`r`n")
 $names = @('VBMP', 'VBTools', 'CheatManagerEnablerMod', 'ConsoleCommandsMod', 'ConsoleEnablerMod', 'SplitScreenMod', 'LineTraceMod', 'BPML_GenericFunctions', 'BPModLoaderMod', 'Keybinds')
 $entries = $names | ForEach-Object {
-    $on = if ($_ -in 'SplitScreenMod', 'LineTraceMod') { 'false' } else { 'true' }
+    $on = if ($_ -in 'SplitScreenMod', 'LineTraceMod', 'Keybinds') { 'false' } else { 'true' }
     "    {`r`n        `"mod_name`": `"$_`",`r`n        `"mod_enabled`": $on`r`n    }"
 }
 [IO.File]::WriteAllText((Join-Path $ue 'Mods\mods.json'), "[`r`n" + ($entries -join ",`r`n") + "`r`n]")

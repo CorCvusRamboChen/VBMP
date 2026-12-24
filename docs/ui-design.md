@@ -1,5 +1,10 @@
 # 联机 UI 设计（v1 草案）
 
+> **2026-12-24（0.15.0）起画风和入口都换了**，以代码和 `research/phase5-02-native-ui.md` 为准：
+> 主菜单中间的蓝色面板没有了，改成一整块游戏自己的屏幕（`menu.lua`），入口是主菜单和暂停菜单里的"联机"按钮；
+> HUD 用游戏的细线框、字体和颜色；背包里的 VBTools 面板用原版按钮，联机按钮从那里移走了。
+> 下面的布局尺寸和字段出处仍然有效。
+
 - 日期：2026-11-04，build `23764881`
 - 代码：`src/lua/VBMP/Scripts/hud.lua`（纯展示 + 本地采样，不收发网络包）
 - 出处约定：**CXX** = `research/_local/dumps/23764881-20261104-024205/CXXHeaderDump/<文件>`，**UHT** = 同目录 `UHTHeaderDump/<模块>/Public/<文件>`，**OBJ** = 同目录 `UE4SS_ObjectDump.txt`，**清单** = `research/_local/filelist-23764881.tsv`

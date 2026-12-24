@@ -68,14 +68,36 @@ function M.localController()
     return valid(pc) and pc or nil
 end
 
+-- While the backpack or the map is open the game gives the controller a camera 1200 m under the
+-- ground (CH_MapViewCamera_C; its LimaCharacter is the player). Taken for the player, everyone who
+-- opened the backpack vanished for the teammates, and nothing kept them from dying (real key
+-- presses, dual test 2026-12-24).
+local MAP_CAMERA = "CH_MapViewCamera_C"
+local function mapCamera(pc)
+    local p = pc.Pawn
+    if not valid(p) then return nil end
+    local c = p:GetClass()
+    return valid(c) and c:GetFName():ToString() == MAP_CAMERA, p
+end
+
 function M.localPlayer()
     local pc = M.localController()
-    if valid(pc) then
-        local p = nil
-        pcall(function() p = pc.Pawn end)
-        if valid(p) then return p end
-    end
-    return nil
+    if not valid(pc) then return nil end
+    local ok, isMap, p = pcall(mapCamera, pc)
+    if not ok or not valid(p) then return nil end
+    if isMap then p = p.LimaCharacter end
+    return valid(p) and p or nil
+end
+
+-- Close the backpack / map and give the controller back to the player. Not from a hook.
+function M.closeBackpack()
+    local pc = M.localController()
+    if not valid(pc) then return end
+    local ok, isMap, p = pcall(mapCamera, pc)
+    if not ok or not isMap then return end
+    local screen = require("gameui").activeScreen()
+    if screen then screen:DeactivateWidget() end
+    p:TransitionOutMap()
 end
 
 -- Shared "a remote result is being applied" flag: damage hooks in other modules must not report

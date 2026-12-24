@@ -74,6 +74,9 @@
 - **读不存在的属性不报错**：`a.ProjectileMovement.Velocity.X` 在没有这个组件时返回 `TrivialObject`，`pcall` 抓不到，要用 `type(v) == "number"` 判断
 - **撤离任务**（2026-11-13，`research/phase4-09-extraction.md`）：`PlayerInZone` 每调用一次多一个上传计时器（不是幂等的）；任务失败时也会调用 `StrongholdCompleted`，`Failed?` 在之后才设上，所以判断成败要延后再看；客户端删掉撤离任务刚刷出的敌人会崩，要先 `StopSpawner`；用 `K2_SetActorLocation` 传送不一定触发区域进出的重叠事件，判断在不在区域里用距离；同一个世界里手动生成第二套撤离任务会关联不上，测试要重启
 - **队友化身**（2026-11-12，`research/phase4-08-avatars.md`）：每个 `CH_LimaCharacter_C` 都会建自己的可见 HUD（`PlayerIcons`、`MissionHUD`），盖在本地 HUD 上，生成的化身 / 替身要折叠它们。武器子 Actor 的 `GetOwner()` 为空，判断"是不是我的枪"要和 `CurrentlyEquipedWeapon` 比地址。注入开火用 `IA_Shoot`（`IA_Fire` 不开枪），hook 每颗子弹用 `BP_Weapon_Base_C:FireProjectile`
+- **打开背包（I）或地图（M）时，控制器的 Pawn 是地下的地图镜头 `CH_MapViewCamera_C`**，不是玩家（2026-12-24，真实按键实测）：本地玩家一律用 `aggro.localPlayer()`，不要直接读 `pc().Pawn`。`TransitionOutMap()` 把控制权还给角色
+- **原版画风的界面**（2026-12-24，`research/phase5-02-native-ui.md`）：用 `gameui.lua`（空白屏幕压进 `MenuStack`、`WBP_BasicButton_C` 按钮）。主菜单的"继续"被别的屏幕盖住时不会往下走，要先退掉上面的屏幕（`gameui.playMenu()`）。换关前必须关掉自己的屏幕，它跨关卡不销毁
+- **游戏没有躺倒 / 爬行动画**：倒地是把游侠模型放倒（Roll 80）加踉跄动画；自己视角改 `CameraLagRoot` 的相对 Z 和 `CameraAdditionalRoll`；禁用动作用 `MASTER_Can…?`
 - **双开自测（推荐）**：`.\tools\dualtest-start.ps1 -SaveSlot <名字> -Join`（约 40 秒，先备份存档再部署、启动两个游戏并加入）；`tools/gx.sh [-l N] A x.lua B '代码'` 在两个游戏里跑 Lua（1.5–3 秒，每次每边只能一段）；`tools/remote/freeze.ps1` 冻结一边模拟断线（超时 45 秒）；`tools/remote/dual_stop.ps1 -Restore <存档槽>` 只关自己启动的游戏并恢复存档
 - **离线测试**：`tools/ci/test_{codec,session,transport}.lua`（CI 也跑），改会话 / 协议前后都要跑
 - **自测**：`tools/selftest-start.ps1` 启动游戏并点"继续"（从不点"新游戏"），`tools/dev.ps1` 在游戏里执行 Lua 和截图（需要启用 VBDev）。测试前先存档槽，测完恢复。**不要从 ssh 直接运行 `steam.exe`**，游戏要通过 `launch_game.ps1`（一次性计划任务）在用户桌面里启动

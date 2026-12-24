@@ -179,8 +179,7 @@ function M.new(log)
         local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
         local dt = StaticFindObject(DAMAGE_TYPE)
         if not valid(dt) then pcall(LoadAsset, DAMAGE_TYPE); dt = StaticFindObject(DAMAGE_TYPE) end
-        local pc = FindFirstOf("PC_LimaPlayerController_C")
-        local me = valid(pc) and pc.Pawn or nil
+        local pc, me = require("aggro").localController(), require("aggro").localPlayer()
         local hp = obj.CurrentHealth
         if type(hp) ~= "number" or hp < 0 then hp = 0 end
         applying = true

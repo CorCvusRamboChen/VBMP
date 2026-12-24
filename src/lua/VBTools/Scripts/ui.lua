@@ -1,7 +1,8 @@
 -- VBTools in-game panel: injected into the inventory screen while it is open.
--- Built at runtime from plain UMG widgets (Border / VerticalBox / HorizontalBox / TextBlock /
--- Button) inside the inventory widget's own WidgetTree. Button clicks are detected by polling
--- IsPressed/IsHovered, which avoids binding dynamic delegates from Lua.
+-- Built at runtime from the game's own buttons, frame and fonts (user, 2026-12-24: "我还要做游戏内的ui,
+-- 不要外置ui") inside the inventory widget's own WidgetTree. The toolkit is VBMP's gameui.lua: the
+-- two mods are installed together, each with its own Lua state. Co-op itself is on the co-op screen
+-- (main menu, pause menu), no longer here.
 --
 -- Game facts (build 23764881):
 --   UWBP_PlayerInventoryMain_C : UVB_CommonActivatableWidget (CommonUI, IsActivated())
@@ -10,27 +11,26 @@
 
 local M = {}
 
+package.path = package.path .. ";" .. (package.path:gsub("VBTools", "VBMP"))
+local kit = require("gameui")
+
 local POLL_MS = 50
 local REFRESH_TICKS = 10          -- rebuild content check every ~0.5 s
 local INVENTORY_CLASS = "WBP_PlayerInventoryMain_C"
 
-local HALIGN_RIGHT = 3
-local VALIGN_CENTER = 2
 local VIS_VISIBLE = 0
 local VIS_COLLAPSED = 1
 
 local api
 local enabled = true
 local inv = nil
-local panel = nil                 -- our Border
+local panel = nil                 -- our Overlay
 local body = nil                  -- VerticalBox inside it
-local buttons = {}                -- { widget, onClick, wasPressed }
+local buttons = {}                -- addresses of our buttons, for kit.forget
+local loadingNow = false          -- a button could not be made yet: its class is still loading
 local signature = nil
 local status = ""
 local ticks = 0
-local counter = 0
-local classes = {}
-local font = nil
 
 -- Panel size, remembered in Saved\VBTools_panel.txt: it can cover part of the backpack, so the
 -- player can shrink it ([－]/[＋], render scale around its top centre) or fold it to its title.
@@ -62,68 +62,28 @@ local function applyScale()
     pcall(function() panel:SetRenderScale({ X = prefs.scale, Y = prefs.scale }) end)
 end
 
-local function cls(name)
-    if not classes[name] then classes[name] = StaticFindObject("/Script/UMG." .. name) end
-    return classes[name]
-end
-
-local function new(className)
-    counter = counter + 1
-    return StaticConstructObject(cls(className), inv.WidgetTree, FName("VBTools_" .. className .. "_" .. counter))
-end
-
-local function gameFont()
-    if font == nil then
-        local ok, f = pcall(function() return inv.InventoryWidget.VoidiumText.Font end)
-        font = ok and f or false
-    end
-    return font or nil
-end
-
--- The game's font is applied to our own TextBlock first and only that copy is resized, so
--- the game's widget is never touched.
-local function text(str, size)
-    local t = new("TextBlock")
-    t:SetText(FText(str))
-    local f = gameFont()
-    if f then
-        pcall(function()
-            t:SetFont(f)
-            local own = t.Font
-            own.Size = size or 16
-            t:SetFont(own)
-        end)
-    end
-    return t
-end
-
-local function pad(slot, l, t, r, b)
-    pcall(function() slot:SetPadding({ Left = l, Top = t, Right = r, Bottom = b }) end)
+local function text(str, size, color)
+    return kit.text(inv.WidgetTree, str, size or 16, { color = color or kit.COLOR.white })
 end
 
 local function addRow(widgets)
-    local row = new("HorizontalBox")
-    for _, w in ipairs(widgets) do
-        local s = row:AddChildToHorizontalBox(w)
-        pad(s, 0, 0, 10, 0)
-        pcall(function() s:SetVerticalAlignment(VALIGN_CENTER) end)
-    end
-    local s = body:AddChildToVerticalBox(row)
-    pad(s, 0, 3, 0, 3)
-    return row
+    local row = kit.make(inv.WidgetTree, "HorizontalBox")
+    for _, w in ipairs(widgets) do if w then kit.hadd(row, w, { 0, 0, 6, 0 }) end end
+    kit.vadd(body, row, { 0, 3, 0, 3 }, "left")
 end
 
-local function addLine(str, size)
-    local s = body:AddChildToVerticalBox(text(str, size))
-    pad(s, 0, 4, 0, 2)
-end
+local function addTitle(str) kit.vadd(body, text(str, 16, kit.COLOR.lime), { 0, 10, 0, 2 }) end
+local function addLine(str, size) kit.vadd(body, text(str, size or 15), { 0, 2, 0, 2 }) end
 
-local function button(label, onClick, color)
-    local b = new("Button")
-    b:SetContent(text(label, 14))
-    pcall(function() b:SetBackgroundColor(color or { R = 0.25, G = 0.55, B = 1.0, A = 1.0 }) end)
-    table.insert(buttons, { widget = b, onClick = onClick, wasPressed = false })
-    return b
+-- The game's own button in a size box; false while its class is still loading (rebuilt then).
+local function button(label, onClick, width, red)
+    local box, b = kit.button(inv.WidgetTree, label, function()
+        onClick()
+        signature = nil               -- rebuild with fresh state
+    end, { w = width or 130, h = 38, red = red })
+    if not box then loadingNow = true; return false end
+    buttons[#buttons + 1] = b:GetAddress()
+    return box
 end
 
 local function isOpen(w)
@@ -146,49 +106,24 @@ end
 
 local function attach()
     local root = inv.WidgetTree.RootWidget
-    panel = new("Border")
-    pcall(function() panel:SetBrushColor({ R = 0.02, G = 0.03, B = 0.06, A = 0.85 }) end)
-    pcall(function() panel:SetPadding({ Left = 14, Top = 10, Right = 14, Bottom = 12 }) end)
-    body = new("VerticalBox")
-    panel:SetContent(body)
+    local tree = inv.WidgetTree
+    body = kit.make(tree, "VerticalBox")
+    panel = kit.make(tree, "Overlay")
+    kit.oadd(panel, kit.image(tree, nil, nil, { R = 0.004, G = 0.005, B = 0.007, A = 0.85 }), nil, "fill", "fill")
+    kit.oadd(panel, kit.image(tree, kit.PATHS.thin, { 0.3, 0.9, 0.3, 0.9 }, { R = 0.85, G = 0.89, B = 0.66, A = 1 }), nil, "fill", "fill")
+    kit.oadd(panel, body, { 18, 12, 18, 14 }, "fill", "fill")
 
-    local rootClass = root:GetClass():GetFName():ToString()
+    local rootClass = kit.className(root)
     if rootClass == "CanvasPanel" then
         -- Top centre, between the weapon grid (left) and the backpack grid (right); the first
-        -- placement (right edge) covered the backpack, which becomes the shared inventory.
-        local s = root:AddChildToCanvas(panel)
-        s:SetAnchors({ Minimum = { X = 0.5, Y = 0 }, Maximum = { X = 0.5, Y = 0 } })
-        s:SetAlignment({ X = 0.5, Y = 0 })
-        s:SetPosition({ X = 0, Y = 150 })
-        s:SetAutoSize(true)
-        s:SetZOrder(1000)
+        -- placement (right edge) covered the backpack.
+        kit.place(root, panel, { 0.5, 0 }, { 0.5, 0 }, { 0, 150 }, nil, 1000)
     elseif rootClass == "Overlay" then
-        local s = root:AddChildToOverlay(panel)
-        s:SetHorizontalAlignment(HALIGN_RIGHT)
-        s:SetVerticalAlignment(VALIGN_CENTER)
-        pad(s, 0, 0, 40, 0)
+        kit.oadd(root, panel, { 0, 0, 40, 0 }, "right", "center")
     else
         root:AddChild(panel)
     end
     api.log("panel attached to inventory root (" .. rootClass .. ")")
-end
-
--- VBMP (multiplayer) runs in its own Lua state; it publishes its status to a file and reads
--- commands from another (see src/lua/VBMP/Scripts/main.lua).
-local SAVED = (os.getenv("LOCALAPPDATA") or ".") .. "\\VOIDBREAKER\\Saved\\"
-
-local function mpStatus()
-    local f = io.open(SAVED .. "VBMP_status.txt", "r")
-    if not f then return nil end
-    local lines = {}
-    for line in f:lines() do if line ~= "" then table.insert(lines, line) end end
-    f:close()
-    return lines
-end
-
-local function mpCommand(cmd)
-    local f = io.open(SAVED .. "VBMP_cmd.txt", "w")
-    if f then f:write(cmd, "\n"); f:close() end
 end
 
 local function computeState()
@@ -199,11 +134,6 @@ local function computeState()
     local okB, bosses = pcall(api.findBosses)
     if not okB then bosses = {} end
     local parts = {}
-    -- Counters and ping change every second; rebuilding that often would eat button clicks
-    -- (a click is a press and a release on the same widget), so they stay out of the signature.
-    for _, l in ipairs(mpStatus() or {}) do
-        if not l:find("^包：") then table.insert(parts, (l:gsub("%d+ ms", ""))) end
-    end
     for _, t in ipairs(triples) do table.insert(parts, t.w .. t.key) end
     for _, b in ipairs(bosses) do table.insert(parts, api.bossSummary(b)) end
     table.insert(parts, status)
@@ -212,62 +142,51 @@ end
 
 local function rebuild(char, triples, bosses)
     body:ClearChildren()
-    buttons = {}
+    kit.forget(buttons)
+    buttons, loadingNow = {}, false
     applyScale()
 
-    local small = { R = 0.3, G = 0.3, B = 0.38, A = 1.0 }
     local function setScale(d)
         prefs.scale = math.max(SCALE_MIN, math.min(SCALE_MAX, math.floor((prefs.scale + d) * 10 + 0.5) / 10))
         savePrefs()
         applyScale()
     end
     addRow({
-        text("VBTools", 20),
-        button("－", function() setScale(-SCALE_STEP) end, small),
-        button("＋", function() setScale(SCALE_STEP) end, small),
+        kit.sized(inv.WidgetTree, text("工具", 20), 150),
+        button("－", function() setScale(-SCALE_STEP) end, 50),
+        button("＋", function() setScale(SCALE_STEP) end, 50),
         button(prefs.collapsed and "展开" or "收起", function()
             prefs.collapsed = not prefs.collapsed
             savePrefs()
-        end, small),
+        end, 90),
     })
     if prefs.collapsed then return end
 
-    local mp = mpStatus()
-    if mp then
-        addLine("联机（VBMP）", 16)
-        for _, l in ipairs(mp) do addLine("  " .. l, 14) end
-        addRow({
-            button("开房", function() mpCommand("host"); status = "已请求开房" end),
-            button("加入好友", function() mpCommand("join"); status = "正在寻找开房的好友…" end),
-            button("离开", function() mpCommand("leave"); status = "已离开联机" end),
-            button("本机回环", function() mpCommand("loopback"); status = "回环测试：2 秒后你会看到自己" end),
-        })
-    end
-
-    addLine("模组合成（3 个相同 → 1 个触发两次）", 16)
-    if #triples == 0 then
-        addLine("  同一把武器上没有 3 个相同的模组", 14)
-    end
-    for _, t in ipairs(triples) do
-        local label = string.format("  武器%d  %s ×3", t.w, t.name)
-        local bonus = api.fusionBonus(t.w, t.key)
-        if bonus > 0 then label = label .. string.format("（已合成 +%d）", bonus) end
-        -- Fusion is disabled until redesigned (see fuse() in main.lua); list only.
-        addRow({ text(label .. "　（合成功能修复中）", 14) })
+    if #triples > 0 then
+        addTitle("模组合成（3 个相同 → 1 个触发两次）")
+        for _, t in ipairs(triples) do
+            local label = string.format("武器%d  %s ×3", t.w, t.name)
+            local bonus = api.fusionBonus(t.w, t.key)
+            if bonus > 0 then label = label .. string.format("（已合成 +%d）", bonus) end
+            -- Fusion is disabled until redesigned (see fuse() in main.lua); list only.
+            addLine(label .. "　（合成功能修复中）")
+        end
     end
 
     if #bosses > 0 then
-        addLine("Boss 救援", 16)
-        for _, b in ipairs(bosses) do addLine("  " .. api.bossSummary(b), 14) end
+        addTitle("Boss 救援")
+        for _, b in ipairs(bosses) do addLine(api.bossSummary(b)) end
         addRow({
             button("解除卡死", function() api.bossAction("unstick"); status = "已尝试解除卡死" end),
             button("下一阶段", function() api.bossAction("stage"); status = "已推进阶段" end),
-            button("击杀", function() api.bossAction("kill"); status = "已触发击杀" end),
-            button("场地判胜", function() api.bossAction("arena"); status = "已让场地判胜" end),
+        })
+        addRow({
+            button("击杀", function() api.bossAction("kill"); status = "已触发击杀" end, nil, true),
+            button("场地判胜", function() api.bossAction("arena"); status = "已让场地判胜" end, nil, true),
         })
     end
 
-    addLine("局外成长", 16)
+    addTitle("局外成长")
     addRow({
         button("永久升级", function()
             status = api.openMenu("perma") and "已打开永久升级" or "打开失败，见日志"
@@ -277,30 +196,13 @@ local function rebuild(char, triples, bosses)
         end),
     })
 
-    addLine("存档", 16)
+    addTitle("存档")
     addRow({ button("存档快照", function()
         local name = api.saveSnapshot()
         status = name and ("已存为槽 " .. name) or "快照失败，见日志"
     end) })
 
     if status ~= "" then addLine(status, 14) end
-end
-
-local function pollButtons()
-    for _, b in ipairs(buttons) do
-        if api.valid(b.widget) then
-            local pressed = b.widget:IsPressed()
-            if b.wasPressed and not pressed and b.widget:IsHovered() then
-                local ok, err = pcall(b.onClick)
-                if not ok then
-                    api.log("panel action FAILED: " .. tostring(err))
-                    status = "操作失败，见日志"
-                end
-                signature = nil       -- force a rebuild with fresh state
-            end
-            b.wasPressed = pressed
-        end
-    end
 end
 
 local function hide()
@@ -317,7 +219,6 @@ local function tick()
             hide()
             inv = found
             panel = nil
-            font = nil
         end
         if not api.valid(inv) then return end
     end
@@ -329,19 +230,20 @@ local function tick()
     end
     panel:SetVisibility(VIS_VISIBLE)
 
-    pollButtons()
+    kit.poll(function() status, signature = "操作失败，见日志", nil end)
 
     if signature == nil or ticks % REFRESH_TICKS == 0 then
         local char, triples, bosses, sig = computeState()
         if sig ~= signature then
             rebuild(char, triples, bosses)
-            signature = sig
+            signature = not loadingNow and sig or nil
         end
     end
 end
 
 function M.start(a)
     api = a
+    kit.init(a.log, "VBTools")
     loadPrefs()
     -- Game-thread loop (LoopAsync raced with game-thread hooks in the same Lua state).
     LoopInGameThreadWithDelay(POLL_MS, function()

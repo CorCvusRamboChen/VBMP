@@ -46,6 +46,9 @@ if ($Shot) {
     New-Item -ItemType Directory -Force $dst | Out-Null
     $name = (Get-Date -Format 'HHmmss') + '_' + (Split-Path $src -Leaf)
     scp @ssh ("${GamingPc}:" + $src.Replace('\', '/')) (Join-Path $dst $name) | Out-Null
+    # The copy here is enough: do not let test shots pile up in the player's folder (delete the
+    # local one too once it has been looked at).
+    if (Test-Path (Join-Path $dst $name)) { ssh @ssh -n $GamingPc ('del "' + $src + '"') }
     Join-Path $dst $name
     return
 }

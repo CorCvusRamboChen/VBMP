@@ -12,24 +12,26 @@ Both players need the same VBMP version and must be Steam friends.
 
 ## Play
 
-- **Host**: in the main menu, the "VBMP 联机" panel → **继续并开房** (continue and host).
-- **Friend**: in the same panel, under the list of friends who are hosting, click **加入** (join) next to the host.
+- **Host**: main menu → **联机** (co-op) → **开房** (host); it continues your save and hosts as soon as you are in. Already in a level: Esc → **联机** → **开房**.
+- **Friend**: main menu → **联机** → **加入好友** (join a friend) → **加入** next to the host.
+- A teammate is down: stand next to them and hold E (gamepad X) for 3 seconds. Middle mouse button: mark the place or enemy you are looking at for your teammate.
 
 The friend plays in the host's current run with a copy of the host's run inventory (weapons, mods, backpack, credits); after that each inventory is separate. The friend's own save is never written during co-op: when they go back to the main menu they return to their own run, and out-of-run progress earned in co-op (Voidium, upgrades, unlocks, research, decryptors, schematics) is carried into their save. Saves are backed up automatically whenever a join really happens.
 
 ## What is synchronised
 
 - **World**: the host's save (layout, regions, story), destructibles, chests, switches, levers, obelisks, story and dialogue, region progress, traversal terrain between regions, level changes.
-- **Combat**: enemies run on the host (health and count scaled ×1.5 for two players), each player's damage and enemy bullets aimed at whoever the enemy targets, downed / revive, time stop, enemy drops (everyone gets their own).
+- **Combat**: enemies run on the host (health and count scaled ×1.5 for two players), each player's damage and enemy bullets aimed at whoever the enemy targets, downed / revive (the teammate's body falls and lies on the ground; the downed player sees who is reviving them), time stop, enemy drops (everyone gets their own).
 - **Missions**: strongholds, wave missions, mini-bosses, boss arenas, extraction missions (data cube, upload zone, success and failure), the boss health bar.
 - **Teammates**: a body (the Ranger model with a glowing ice overlay, walking / running / falling / firing animations), their bullets, grenades and ability actors (copies that deal no damage, so nothing is counted twice).
+- **Interface**: the co-op screen in the main menu and pause menu, teammate health, names and markers are built from the game's own widgets.
 - **Connection**: Steam P2P through a small helper process; a client whose host stops answering keeps trying to reconnect for 90 seconds.
 
 The full list of co-op issues and their state is in [docs/coop-issues.md](docs/coop-issues.md) (Chinese); a comparison with mature co-op mods is in [docs/review-2026-12.md](docs/review-2026-12.md).
 
 ## Troubleshooting
 
-See [docs/troubleshooting.md](docs/troubleshooting.md). In short: both players on the same version, host clicks **离开联机** then hosts again, and if it still fails click **打包日志** in the main-menu panel and send the zip from your desktop.
+See [docs/troubleshooting.md](docs/troubleshooting.md). In short: both players on the same version, host clicks **离开联机** then hosts again, and if it still fails click **联机 → 帮助与日志 → 打包日志** and send the zip from your desktop.
 
 ## Development
 

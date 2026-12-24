@@ -18,7 +18,7 @@ local T = codec.T
 
 local M = {}
 
-M.MOD_BUILD = 11                 -- bump when the protocol or sync behaviour changes (2: 0.3.0, messages 12-26; 3: 0.6.0, STORY 27; 4: 0.7.0, REGION 28, TRAV 29; 5: 0.8.0, MISSION 30; 6: 0.9.0, PLAYER_GEAR 31, PLAYER_FIRE 32; 7: 0.10.0, LOG_REQ 33, LOG_CHUNK 34, backpack copied on join; 8: 0.11.0, BOSS_BAR 35; 9: 0.12.0, MISSION codes 3-5 for extractions; 10: 0.13.0, ABILITY 36; 11: 0.14.0, RESYNC 37, ENEMY_ANIM 38, GAME_INFO 39, MISSION code 7)
+M.MOD_BUILD = 12                 -- bump when the protocol or sync behaviour changes (2: 0.3.0, messages 12-26; 3: 0.6.0, STORY 27; 4: 0.7.0, REGION 28, TRAV 29; 5: 0.8.0, MISSION 30; 6: 0.9.0, PLAYER_GEAR 31, PLAYER_FIRE 32; 7: 0.10.0, LOG_REQ 33, LOG_CHUNK 34, backpack copied on join; 8: 0.11.0, BOSS_BAR 35; 9: 0.12.0, MISSION codes 3-5 for extractions; 10: 0.13.0, ABILITY 36; 11: 0.14.0, RESYNC 37, ENEMY_ANIM 38, GAME_INFO 39, MISSION code 7; 12: 0.15.0, REVIVING 41, MARK 42)
 local SEND_RATE = 1 / 30
 local HELLO_EVERY = 1.0
 local HELLO_GIVE_UP = 30.0
@@ -108,6 +108,7 @@ function M.new(opts)
     local peerlogs = opts.peerlogs
     local loadsBase = worldsync and worldsync.stats.loads or 0
     local lastDownFlag = 0
+    local lastMaxHp = nil
 
     -- HUD (hud.lua) is optional; every call is guarded so a UI error never breaks networking.
     local hud = opts.hud
@@ -415,6 +416,7 @@ function M.new(opts)
                 timers.hp, timers.hpForce = 0, 0
                 lastHp, lastDownFlag = localState.hp, downFlag
                 local maxHp = type(localState.maxHp) == "number" and localState.maxHp or 0
+                lastMaxHp = maxHp
                 local bytes = codec.encode(T.PLAYER_HP, tr.selfId, localState.hp, maxHp, downFlag)
                 -- reliable when the downed flag is in it: a lost "downed" would strand the player
                 for _, id in ipairs(targets) do sendRaw(id, bytes, downFlag == 1) end
@@ -573,6 +575,7 @@ function M.new(opts)
             local pp = S.peers[sender]
             if pp then
                 pp.downed = ((c or 0) & 1) ~= 0
+                pp.hp, pp.maxHp = a, b
                 puppets.setDowned(sender, pp.downed)
             end
             relay(sender, bytes, false)
@@ -645,6 +648,17 @@ function M.new(opts)
             elseif S.mode == "host" and S.peers[a] then
                 sendRaw(a, bytes, true)                       -- client revives client: forward
             end
+        elseif kind == T.REVIVING then
+            if not downed or not knownPeer(sender) then return end
+            if a == tr.selfId then downed.onReviving(S.peers[sender] and S.peers[sender].name, b)
+            elseif S.mode == "host" and S.peers[a] then sendRaw(a, bytes, true) end
+        elseif kind == T.MARK then
+            if not knownPeer(sender) then return end
+            local p = S.peers[sender]
+            if p and (p.level == nil or lastLevelSent == nil or p.level == lastLevelSent) then
+                H("addMark", sender, a, b, c, d)
+            end
+            relay(sender, bytes, true)
         elseif kind == T.WORLD_SAVE then
             if worldsync and S.mode == "client" and sender == S.hostId then
                 -- After a reconnect the host sends its save again (we are new to it). If we never
@@ -929,6 +943,10 @@ function M.new(opts)
                 teammates = mates,
                 isHost = (S.mode == "host"),
                 sendWipe = function() for _, id in ipairs(targets) do send(id, T.WIPE, true) end end,
+                sendReviving = function(id, percent)
+                    if S.mode == "host" then send(id, T.REVIVING, true, id, percent)
+                    elseif S.hostId then send(S.hostId, T.REVIVING, true, id, percent) end
+                end,
                 sendRevive = function(id)
                     if S.mode == "host" then send(id, T.REVIVE, true, id)
                     elseif S.hostId then send(S.hostId, T.REVIVE, true, id) end
@@ -958,8 +976,8 @@ function M.new(opts)
         timers.status = timers.status + dt
         if timers.status >= 1 then
             timers.status = 0
-            local label = ({ host = "房主", client = "客户端", loopback = "本机回环" })[S.mode] or S.mode
-            H("setStatus", string.format("VBMP %s · %d 人", label, #targets + 1))
+            H("setStatus", #targets > 0 and string.format("联机 · %d 人", #targets + 1)
+                or S.mode == "host" and "联机 · 等待好友" or "联机 · 正在连接")
         end
 
         timers.level = timers.level + dt
@@ -989,6 +1007,18 @@ function M.new(opts)
         local ok, err = pcall(step, now, dt, localState)
         if tr.flush then tr.flush() end
         if not ok then error(err, 0) end
+    end
+
+    -- For the co-op screen (menu.lua).
+    function S.team()
+        local t = { mode = S.mode, state = S.state, error = S.error, members = {
+            { id = "me", me = true, name = S.selfName, host = S.mode == "host", hp = lastHp, maxHp = lastMaxHp,
+              downed = lastDownFlag == 1 } } }
+        for id, p in pairs(S.peers) do
+            table.insert(t.members, { id = id, name = p.name, host = id == S.hostId, hp = p.hp, maxHp = p.maxHp, ping = p.rtt,
+                downed = p.downed, elsewhere = lastLevelSent ~= nil and p.level ~= nil and p.level ~= lastLevelSent })
+        end
+        return t
     end
 
     function S.describe()

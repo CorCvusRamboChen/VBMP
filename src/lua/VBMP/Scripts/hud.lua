@@ -1,10 +1,11 @@
--- VBMP HUD: multiplayer UI built at runtime from plain UMG widgets (same technique as the
--- VBTools inventory panel, src/lua/VBTools/Scripts/ui.lua). Pure presentation plus local
+-- VBMP HUD: multiplayer UI built at runtime in the look of the game's own HUD (0.15.0, user
+-- 2026-12-24: "不要外置ui"): its font, its thin frame texture, its pale and lime colours, and the
+-- left edge of its health bar (x = 40). Widgets come from gameui.lua. Pure presentation plus local
 -- sampling: this module never sends or receives packets; main.lua/session.lua push state in
 -- through the setters below and read the local cursor out. Design: docs/ui-design.md.
 --
 --   always-on HUD   teammate rows (name, HP, ping, status, revive bar), local downed/revive
---                   prompt, toasts, status line, screen-space teammate name tags
+--                   prompt, toasts, status line, screen-space teammate name tags and marks
 --   inventory       remote teammates' cursors and the shared-backpack slot they are dragging
 --   enemies         applyEnemyHealth(): write host values into an enemy and refresh its bar
 --
@@ -64,32 +65,34 @@ local HALIGN_CENTER = 2
 local VALIGN_CENTER = 2
 local LAYER_Z = 900
 
-local BAR_WIDTH = 220
-local TAG_HEAD_OFFSET = 100       -- cm above the reported (actor) location
+local BAR_WIDTH = 240
+local LEFT = 40                   -- the game's health bar and currency boxes start here
 local TAG_EDGE_X = 170            -- off-screen tags stick this far inside the screen's sides (half a long tag)
 local TAG_TOP, TAG_BOTTOM = 0.14, 0.72   -- ... and between these shares of its height
 local TOAST_MAX = 5
+local TOAST_WIDTH = 520
+local MARK_SECONDS = 10
 local TOAST_SECONDS = 5
 local CURSOR_LERP = 0.5
 
 local function rgba(r, g, b, a) return { R = r, G = g, B = b, A = a or 1 } end
 M.COLOR = {
-    white = rgba(0.92, 0.94, 0.97),
-    grey = rgba(0.5, 0.52, 0.56),
-    green = rgba(0.35, 0.9, 0.45),
-    yellow = rgba(1.0, 0.8, 0.25),
-    red = rgba(1.0, 0.28, 0.25),
-    blue = rgba(0.35, 0.65, 1.0),
+    white = rgba(0.85, 0.89, 0.66),           -- the pale colour of the game's HUD
+    grey = rgba(0.4, 0.43, 0.36),
+    green = rgba(0.85, 0.89, 0.66),           -- health: like the game's own bar
+    yellow = rgba(1.0, 0.62, 0.08),
+    red = rgba(1.0, 0.1, 0.06),
+    blue = rgba(0.58, 1.0, 0.0),              -- progress and actions: the game's lime
 }
 local C = M.COLOR
-local PALETTE = { rgba(0.3, 0.85, 1.0), rgba(1.0, 0.6, 0.2), rgba(0.55, 1.0, 0.4), rgba(1.0, 0.45, 0.9) }
-local BG = rgba(0.02, 0.03, 0.06, 0.7)
+local PALETTE = { rgba(0.1, 0.75, 1.0), rgba(1.0, 0.35, 0.05), rgba(0.9, 0.25, 0.8), rgba(1.0, 0.8, 0.1) }
+local BG = rgba(0.0, 0.0, 0.0, 0.45)
+local ui = require("gameui")
 
 local api
 local enabled = true
 local ticks = 0
 local framedAt = -100              -- tick of the last M.frame() call
-local counter = 0
 local classes = {}
 local libs = {}
 local warned = {}
@@ -99,6 +102,7 @@ local mates = {}                   -- id -> fields (see M.setTeammate) + color, 
 local nextOrder = 0
 local cursors = {}                 -- id -> { x, y, tx, ty, visible, drag }
 local worldPos = {}                -- id -> { x, y, z }
+local marks = {}                   -- id ("me" = ours) -> { x, y, z, kind, born }
 local localDown = nil              -- { reviver, progress, out }
 local reviveAction = nil           -- { name, progress }
 local reviveHint = nil             -- teammate name
@@ -166,10 +170,7 @@ end
 ---------------------------------------------------------------------------------------------
 -- widget helpers (ctx = H or I: { host, font })
 
-local function new(ctx, className_)
-    counter = counter + 1
-    return StaticConstructObject(cls(className_), ctx.host.WidgetTree, FName("VBMP_" .. className_ .. "_" .. counter))
-end
+local function new(ctx, className_) return ui.make(ctx.host.WidgetTree, className_) end
 
 local function setColor(tb, color)
     pcall(function() tb:SetColorAndOpacity({ SpecifiedColor = color, ColorUseRule = 0 }) end)
@@ -230,6 +231,16 @@ local function border(ctx, color, l, t, r, b)
     pcall(function() bd:SetBrushColor(color) end)
     pcall(function() bd:SetPadding({ Left = l or 10, Top = t or 6, Right = r or 10, Bottom = b or 6 }) end)
     return bd
+end
+
+-- A box like the game's currency boxes: dark ground, thin pale frame.
+local function framed(ctx, content, l, t, r, b)
+    local tree = ctx.host.WidgetTree
+    local o = new(ctx, "Overlay")
+    ui.oadd(o, ui.image(tree, nil, nil, BG), nil, "fill", "fill")
+    ui.oadd(o, ui.image(tree, ui.PATHS.thin, { 0.3, 0.9, 0.3, 0.9 }, C.white), nil, "fill", "fill")
+    ui.oadd(o, content, { l, t, r, b }, "fill", "center")
+    return o
 end
 
 local function pad(slot, l, t, r, b)
@@ -315,23 +326,23 @@ local function rebuildTeam()
         local row = {}
         local v = new(H, "VerticalBox")
         local top = new(H, "HorizontalBox")
-        row.name = text(H, m.name or "?", 16, m.color)
-        row.hp = text(H, "", 13, C.white)
-        row.ping = text(H, "-", 13, C.grey)
+        row.name = text(H, m.name or "?", 18, m.color)
+        row.hp = text(H, "", 14, C.white)
+        row.ping = text(H, "-", 12, C.grey)
         hadd(top, row.name.w, 0, 0, 10, 0)
         hadd(top, row.hp.w, 0, 0, 10, 0)
         hadd(top, row.ping.w)
         vadd(v, top)
-        row.bar = bar(H, BAR_WIDTH, 8, C.green)
-        vadd(v, row.bar.box, 0, 2, 0, 0)
+        row.bar = bar(H, BAR_WIDTH, 6, C.green)
+        vadd(v, row.bar.box, 0, 4, 0, 0)
         row.status = text(H, "", 13, C.yellow)
-        vadd(v, row.status.w, 0, 2, 0, 0)
+        vadd(v, row.status.w, 0, 4, 0, 0)
         row.revive = bar(H, BAR_WIDTH, 5, C.blue)
-        vadd(v, row.revive.box, 0, 2, 0, 0)
-        vadd(H.team, v, 0, 4, 0, 6)
+        vadd(v, row.revive.box, 0, 4, 0, 0)
+        vadd(H.team, framed(H, v, 14, 9, 14, 10), 0, 0, 0, 6)
         H.rows[id] = row
     end
-    show(H.teamBorder, #ids > 0)
+    show(H.team, #ids > 0)
 end
 
 local function pingColor(ms)
@@ -411,7 +422,7 @@ local function updateCenter()
     elseif reviveAction then
         big, prog, color = "正在复活 " .. reviveAction.name, reviveAction.progress or 0, C.blue
     elseif reviveHint then
-        sub = "按住 [交互] 复活 " .. reviveHint
+        sub = "按住 E（手柄 X）救起 " .. reviveHint
     end
     show(H.center, big ~= nil or sub ~= nil)
     if big then setText(H.big, big, color) end
@@ -426,11 +437,15 @@ local function rebuildToasts()
     H.toastBox:ClearChildren()
     H.toastWidgets = {}
     for i, t in ipairs(toasts) do
-        local bd = border(H, BG, 10, 4, 10, 4)
         local tb = text(H, t.text, 15, t.color or C.white)
-        bd:SetContent(tb.w)
-        vadd(H.toastBox, bd, 0, 0, 0, 4)
-        H.toastWidgets[i] = bd
+        -- long ones wrap; a short one keeps its own width
+        if #t.text > 90 then pcall(function() tb.w:SetAutoWrapText(true); tb.w:SetWrapTextAt(TOAST_WIDTH) end) end
+        local o = new(H, "Overlay")
+        ui.oadd(o, ui.image(H.host.WidgetTree, nil, nil, BG), nil, "fill", "fill")
+        ui.oadd(o, ui.sized(H.host.WidgetTree, ui.image(H.host.WidgetTree, nil, nil, C.blue), 3), nil, "left", "fill")
+        ui.oadd(o, tb.w, { 14, 6, 14, 6 }, "left", "center")
+        vadd(H.toastBox, o, 0, 0, 0, 4)
+        H.toastWidgets[i] = o
     end
 end
 
@@ -482,63 +497,112 @@ local function ensureTag(id)
     return tag
 end
 
+-- A world point on our layer: x, y, inside the screen; nil when it cannot be told.
+local function project(pc, scr, px, py, pz)
+    local out = {}
+    local ok, res = pcall(function()
+        return lib("WidgetLayoutLibrary"):ProjectWorldLocationToWidgetPosition(pc, { X = px, Y = py, Z = pz }, out, false)
+    end)
+    -- UE4SS fills an out struct into the table itself; accept t[paramName] as well.
+    local sp = (out.X and out) or out.ScreenPosition
+    if not ok or not sp or not sp.X then
+        if not ok then warnOnce("project", "ProjectWorldLocationToWidgetPosition failed: " .. tostring(res)) end
+        return nil
+    end
+    local x, y, onScreen = sp.X, sp.Y, res == true
+    return x, y, onScreen and x >= 0 and y >= 0 and x <= scr.w and y <= scr.h, onScreen
+end
+
+-- Where something outside the screen is shown: at its edge.
+local function toEdge(scr, x, y, onScreen)
+    if not onScreen then x, y = scr.w - x, scr.h end    -- behind the camera: mirror
+    -- x is the middle of the tag; the bottom corners hold the game's own HUD
+    return clamp(x, TAG_EDGE_X, scr.w - TAG_EDGE_X), clamp(y, scr.h * TAG_TOP, scr.h * TAG_BOTTOM)
+end
+
+local function metres(a, x, y, z)
+    return math.floor(math.sqrt((x - a.X) ^ 2 + (y - a.Y) ^ 2 + (z - a.Z) ^ 2) / 100 + 0.5)
+end
+
+-- Marks ("look there", mark.lua): a lime diamond on the spot, who set it and how far it is.
+local function ensureMark(id)
+    local w = H.marks[id]
+    if w then return w end
+    local v = new(H, "VerticalBox")
+    local d = ui.sized(H.host.WidgetTree, ui.image(H.host.WidgetTree, nil, nil, C.blue), 12, 12)
+    pcall(function() d:SetRenderTransformAngle(45) end)
+    local tb = text(H, "", 14, C.white)
+    vadd(v, tb.w, 0, 0, 0, 6, true)
+    vadd(v, d, 0, 0, 0, 0, true)
+    w = { root = v, text = tb, dot = d:GetChildAt(0), slot = place(H.layer, v, 0, 0, 0.5, 1, 0, 0, 12) }
+    H.marks[id] = w
+    return w
+end
+
+local function updateMarks(pc, scr, myLoc)
+    for id, m in pairs(marks) do
+        if now() - m.born > MARK_SECONDS or (id ~= "me" and not mates[id]) then marks[id] = nil end
+    end
+    for id, w in pairs(H.marks) do
+        if not marks[id] then w.root:RemoveFromParent(); H.marks[id] = nil end
+    end
+    for id, m in pairs(marks) do
+        local x, y, inside, onScreen = project(pc, scr, m.x, m.y, m.z)
+        local w = ensureMark(id)
+        show(w.root, x ~= nil)
+        if x then
+            if not inside then x, y = toEdge(scr, x, y, onScreen) end
+            local mate = mates[id]
+            local who = mate and (mate.name or "?") or "你的标记"
+            if m.kind == 1 then who = who .. " · 敌人" end
+            if myLoc then who = who .. string.format("　%dm", metres(myLoc, m.x, m.y, m.z)) end
+            setText(w.text, who, mate and mate.color or C.white)
+            if m.kind ~= w.kind then
+                w.kind = m.kind
+                pcall(function() w.dot:SetBrushColor(m.kind == 1 and C.red or C.blue) end)
+            end
+            w.slot:SetPosition({ X = x, Y = y + 8 })
+        end
+    end
+end
+
 local function updateTags()
     if not valid(H.layer) then return end
     local pc = playerController()
     local scr = screenSize()
     local me = localPlayer()
-    local wll = lib("WidgetLayoutLibrary")
     for id, tag in pairs(H.tags) do
         if not mates[id] then tag.border:RemoveFromParent(); H.tags[id] = nil end
     end
-    if not pc or not scr or not valid(wll) then return end
+    if not pc or not scr or not valid(lib("WidgetLayoutLibrary")) then return end
     local myLoc = nil
     if me then pcall(function() myLoc = me:K2_GetActorLocation() end) end
     for id, m in pairs(mates) do
         local p = worldPos[id]
         local usable = p and m.connected ~= false and not m.otherLevel and not m.out
-        local x, y, onScreen = 0, 0, false
+        local x, y, inside, onScreen
         if usable then
-            local out = {}
-            local ok, res = pcall(function()
-                return wll:ProjectWorldLocationToWidgetPosition(pc, { X = p.x, Y = p.y, Z = p.z + TAG_HEAD_OFFSET }, out, false)
-            end)
-            -- UE4SS fills an out struct into the table itself; accept t[paramName] as well.
-            local sp = (out.X and out) or out.ScreenPosition
-            if ok and sp and sp.X then
-                x, y, onScreen = sp.X, sp.Y, res == true
-            else
-                usable = false
-                if not ok then warnOnce("project", "ProjectWorldLocationToWidgetPosition failed: " .. tostring(res)) end
-            end
+            x, y, inside, onScreen = project(pc, scr, p.x, p.y, p.z)
+            usable = x ~= nil
         end
-        local inside = onScreen and x >= 0 and y >= 0 and x <= scr.w and y <= scr.h
         local visible = usable and (inside or m.downed)
         local tag = (visible or H.tags[id]) and ensureTag(id)
         if tag then
             show(tag.border, visible)
             if visible then
-                if not inside then
-                    if not onScreen then x, y = scr.w - x, scr.h end    -- behind the camera: mirror
-                    -- x is the middle of the tag; the bottom corners hold the game's own HUD
-                    x = clamp(x, TAG_EDGE_X, scr.w - TAG_EDGE_X)
-                    y = clamp(y, scr.h * TAG_TOP, scr.h * TAG_BOTTOM)
-                end
+                if not inside then x, y = toEdge(scr, x, y, onScreen) end
                 local label = m.name or "?"
                 local color = m.color
                 if m.downed then
-                    local dist = ""
-                    if myLoc then
-                        local dx, dy, dz = p.x - myLoc.X, p.y - myLoc.Y, p.z - myLoc.Z
-                        dist = string.format(" %dm", math.floor(math.sqrt(dx * dx + dy * dy + dz * dz) / 100 + 0.5))
-                    end
-                    label, color = "倒地！" .. label .. dist, C.red
+                    local dist = myLoc and string.format("　%dm", metres(myLoc, p.x, p.y, p.z)) or ""
+                    label, color = "倒地　" .. label .. dist, C.red
                 end
                 setText(tag.text, label, color)
                 tag.slot:SetPosition({ X = x, Y = y })
             end
         end
     end
+    updateMarks(pc, scr, myLoc)
 end
 
 ---------------------------------------------------------------------------------------------
@@ -557,12 +621,10 @@ local function attachHud()
     H.font = fontFrom(function() return H.host.VoidCoins.Font end)
     H.layer = makeLayer(H)
     if not H.layer then return false end
-    H.tags = {}
+    H.tags, H.marks = {}, {}
 
-    H.teamBorder = border(H, BG, 10, 6, 10, 6)
     H.team = new(H, "VerticalBox")
-    H.teamBorder:SetContent(H.team)
-    place(H.layer, H.teamBorder, 0, 0.36, 0, 0, 24, 0, 20)
+    place(H.layer, H.team, 0, 0.36, 0, 0, LEFT, 0, 20)
     H.rows = {}
     H.sig = nil
 
@@ -576,7 +638,7 @@ local function attachHud()
     place(H.layer, H.center, 0.5, 0.66, 0.5, 0.5, 0, 0, 30)
 
     H.toastBox = new(H, "VerticalBox")
-    place(H.layer, H.toastBox, 0, 0.2, 0, 0, 24, 0, 25)
+    place(H.layer, H.toastBox, 0, 0.35, 0, 1, LEFT, 0, 25)         -- grows upwards from the team rows
     H.toastWidgets = {}
     H.toastSig = nil
 
@@ -832,7 +894,7 @@ function M.removeTeammate(id)
 end
 
 function M.clear()
-    mates, cursors, worldPos = {}, {}, {}
+    mates, cursors, worldPos, marks = {}, {}, {}, {}
     localDown, reviveAction, reviveHint, statusText = nil, nil, nil, nil
 end
 
@@ -851,7 +913,11 @@ function M.setRemoteCursor(id, x, y, visible, drag)
     if mates[id] then mates[id].inInventory = c.visible end
 end
 
--- World location of a teammate (puppet actor location); x = nil hides the tag.
+-- Someone points at a place: id = teammate or "me"; kind 1 = an enemy. A new mark replaces the
+-- sender's last one.
+function M.addMark(id, x, y, z, kind) marks[id] = { x = x, y = y, z = z, kind = kind or 0, born = now() } end
+
+-- Where a teammate's name goes (puppets.lua: just above the body); x = nil hides the tag.
 function M.setTeammateWorldPos(id, x, y, z)
     if x == nil then worldPos[id] = nil; return end
     local p = worldPos[id]

@@ -5,10 +5,14 @@ param([string]$Restore)
 $ErrorActionPreference = 'Stop'
 $pidFile = Join-Path $env:USERPROFILE 'vbmp\dual_pids.txt'
 $ids = @(Get-Content $pidFile -ErrorAction SilentlyContinue | ForEach-Object { [int]$_ })
+function Get-Own { if ($ids) { Get-Process -Id $ids -ErrorAction SilentlyContinue } }      # an empty -Id is an error
 foreach ($id in $ids) {
     Get-Process -Id $id -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'VOIDBREAKER*' } | Stop-Process -Force
 }
-for ($i = 0; $i -lt 40 -and (Get-Process -Id $ids -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Milliseconds 250 }
+# On a busy PC a killed game can take most of a minute to go. The save must not be put back before.
+for ($i = 0; $i -lt 240 -and (Get-Own); $i++) { Start-Sleep -Milliseconds 250 }
+$stuck = @(Get-Own | ForEach-Object { $_.Id })
+if ($stuck) { throw "the test's own game $($stuck -join ', ') has not gone after 60 s: nothing restored, run this again" }
 Remove-Item $pidFile -ErrorAction SilentlyContinue
 "stopped: $($ids -join ', ')"
 $left = Get-Process -Name 'VOIDBREAKER-Win64-Shipping' -ErrorAction SilentlyContinue

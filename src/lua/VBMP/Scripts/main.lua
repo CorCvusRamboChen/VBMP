@@ -119,7 +119,8 @@ local function localState()
     local rot = player:K2_GetActorRotation()
     local pitch = 0
     if valid(pc) then
-        local ok, cr = pcall(function() return pc:GetControlRotation() end)
+        -- nil controller: the backpack or the map is open, the controller turns another camera
+        local ok, cr = pcall(function() return valid(player.Controller) and pc:GetControlRotation() or nil end)
         if ok and cr then pitch = cr.Pitch end
     end
     local level, world = nil, nil
@@ -173,6 +174,7 @@ local storysync = require("storysync").new(log)
 local coopfixes = require("coopfixes").new(log)
 local regionsync = require("regionsync").new(log, hud, aggroLib.localPlayer)
 local traversal = require("traversal").new(log)
+local mark = require("mark").new(log)
 local mission = require("mission").new(log, { localPlayer = aggroLib.localPlayer })
 -- Teammates' arms, gun and bullets. On the host the aggro stand-in is the avatar and is moved
 -- every frame here instead of by aggro.lua.
@@ -485,48 +487,52 @@ local function command(cmd)
     elseif cmd == "lanjoin" then startSession("client", nil, "localfile")
     elseif cmd == "leave" then stopSession()
     elseif cmd == "hud" then hud.toggle()
+    elseif cmd == "mark" then mark.press()
     elseif cmd == "revivehold" then downed.forceHold = not downed.forceHold; log("revivehold " .. tostring(downed.forceHold))
     else log("unknown command " .. cmd) end
 end
 
 ---------------------------------------------------------------------------------------------
--- main-menu panel (menu.lua)
+-- co-op screen in the main menu and the pause menu (menu.lua)
 
 local saveguardLib = require("saveguard")
 local CONTINUE_FN = "BndEvt__WBP_PlayMenu_BTN_Continue_K2Node_ComponentBoundEvent_4_CommonButtonBaseClicked__DelegateSignature"
-local pendingHostUntil = nil      -- [继续并开房]: host as soon as the level is up
+local pendingHostUntil = nil      -- [开房] in the main menu: host as soon as the level is up
+local pendingContinue = false
 
--- Same pick as worldsync.lua: the menu in the viewport if any, else any live instance (the play
--- menu sits inside a CommonUI stack, where IsInViewport was false - self-test 2026-11-05).
+-- [开房] in the main menu: press Continue as soon as the menu is the screen on top (gameui.lua),
+-- then host once the level is up.
 local function pressContinue()
-    local menu = nil
-    for _, w in ipairs(FindAllOf("WBP_PlayMenu_C") or {}) do
-        if valid(w) and not w:GetFullName():find("Default__", 1, true) then
-            local ok, shown = pcall(function() return w:IsInViewport() end)
-            if menu == nil or (ok and shown) then menu = w end
-        end
-    end
-    if not menu then return false end
+    local menu = require("gameui").playMenu()
+    if not menu then return end
+    pendingContinue = false
     menu[CONTINUE_FN](menu, menu.BTN_Continue)
-    return true
+    log("menu: Continue pressed, hosting when loaded")
 end
 
 local menuApi
 menuApi = {
     log = log,
     inMenu = saveguardLib.inMenu,
-    sessionLines = function()
-        if not session then return {} end
-        local out = {}
-        local ok, lines = pcall(session.describe)
-        if ok then for i = 1, math.min(#lines, 3) do table.insert(out, lines[i]) end end
-        if steamHelper then table.insert(out, "Steam：" .. tostring(steamHelper.detail)) end
-        return out
+    -- nil without a session; detail = what is going on while it is not simply up
+    team = function()
+        if not session then return nil end
+        local t = session.team()
+        t.failed = t.state == "failed" or t.state == "stopped"
+        if t.failed then
+            t.detail = t.error or (steamHelper and steamHelper.state == "error" and steamHelper.detail) or nil
+        elseif session.mode == "client" and worldsync.busy() then
+            t.detail = ({ menu = "正在回到主菜单，准备进入房主的世界…", continue = "正在进入房主的世界…",
+                loading = "正在进入房主的世界…" })[worldsync.phase or ""] or "正在接收房主的世界…"
+        elseif t.state ~= "connected" and #t.members < 2 and steamHelper and steamHelper.detail then
+            t.detail = tostring(steamHelper.detail)
+        end
+        return t
     end,
+    host = function() command("host") end,
     leave = function() stopSession() end,
     hostAfterContinue = function()
-        if pressContinue() then pendingHostUntil = os.time() + 180; log("menu: Continue pressed, hosting when loaded")
-        else error("找不到主菜单的继续按钮") end
+        pendingHostUntil, pendingContinue = os.time() + 180, true
     end,
     join = function(steamId)
         local via = (readIni().transport == "bridge") and "bridge" or "steam"
@@ -635,7 +641,7 @@ local function netStep()
         readCommand()
         if pendingHostUntil then
             if os.time() > pendingHostUntil then
-                pendingHostUntil = nil
+                pendingHostUntil, pendingContinue = nil, false
                 log("menu: gave up waiting for the level to host")
             elseif not saveguardLib.inMenu() and valid(aggroLib.localPlayer()) then
                 pendingHostUntil = nil
@@ -654,6 +660,8 @@ local function netStep()
         end
         if valid(player) then puppets.spawnPending({ now = now, world = player:GetWorld() }) end
         pcall(puppets.animateAll, now)
+        pcall(mark.tick, dt, pc, player, function(x, y, z, kind) session.broadcast("MARK", true, x, y, z, kind) end,
+            function(x, y, z, kind) hud.addMark("me", x, y, z, kind) end)
         if session.mode ~= "loopback" and avatars.role then
             local ok, err = pcall(avatars.tick, dt, { world = valid(player) and player:GetWorld() or nil, puppets = puppets },
                 function(path) session.broadcast("PLAYER_GEAR", true, path) end,
@@ -681,6 +689,7 @@ local function renderStep()
     if not now or not valid(player) then return end
     local cameraYaw = nil
     if valid(pc) then
+        mark.frame(pc)
         pcall(function() cameraYaw = pc.PlayerCameraManager:GetCameraRotation().Yaw end)
     end
     local level = nil
@@ -696,8 +705,8 @@ local function renderStep()
     -- Data only (no widget creation) - safe inside the tick hook.
     for id, p in pairs(puppets.peers) do
         if valid(p.actor) and not p.actor.bHidden then
-            local l = p.actor:K2_GetActorLocation()
-            hud.setTeammateWorldPos(id, l.X, l.Y, l.Z + 200)
+            local l = p.nameAt or p.actor:K2_GetActorLocation()
+            hud.setTeammateWorldPos(id, l.X, l.Y, l.Z)
         else
             hud.setTeammateWorldPos(id, nil)
         end
@@ -730,7 +739,10 @@ LoopInGameThreadWithDelay(NET_MS, function() guarded("net", netStep) end)
 -- switched back as soon as the main menu shows (before the player can press Continue).
 LoopInGameThreadWithDelay(250, function() guarded("saveguard", saveguard.tick) end)
 -- World sync drives a client through menu -> Continue; it must keep running while levels load.
-LoopInGameThreadWithDelay(100, function() guarded("worldsync", function() worldsync.tick(0.1) end) end)
+LoopInGameThreadWithDelay(100, function()
+    guarded("worldsync", function() worldsync.tick(0.1) end)
+    if pendingContinue then guarded("continue", pressContinue) end
+end)
 -- Auto update: check once, 5 s after the mod loads; read the result every second.
 ExecuteInGameThreadWithDelay(5000, function() guarded("update", startUpdateCheck) end)
 LoopInGameThreadWithDelay(1000, function() guarded("update", pollUpdate) end)
@@ -803,6 +815,8 @@ local function selfTest()
         { T.ENEMY_ANIM, 7, 1, 1.25, 0.5, "/Game/ProjectLima/Anim/AM_Mutt_Attack_Primary_Start.AM_Mutt_Attack_Primary_Start", "None" },
         { T.GAME_INFO, "26948067", "0.14.0" },
         { T.REJOIN },
+        { T.REVIVING, 76561197960265730, 45 },
+        { T.MARK, -920.5, -199300.25, 5870.5, 1 },
         { T.DST_BREAK, "BP_DST_M25_4x4_Floor_C_UAID_D8BBC116F90D4F7102_c290eee8a16c5ac0_1466998180", -1192.5, -196694.5, 7165.75 },
     }
     local sender = 76561197960265729

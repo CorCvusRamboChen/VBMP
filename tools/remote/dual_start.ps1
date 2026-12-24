@@ -5,7 +5,7 @@
 # Snapshot the save first (save_slots.ps1); tools\dualtest-start.ps1 does.
 #   dual_start.ps1 [-Join] [-MenuOnlyB]
 # B stays in the main menu with -MenuOnlyB (join from the menu, like a real second player).
-param([switch]$Join, [switch]$MenuOnlyB, [int]$Timeout = 170)
+param([switch]$Join, [switch]$MenuOnlyB, [int]$Timeout = 330)
 $ErrorActionPreference = 'Stop'
 $saved = Join-Path $env:LOCALAPPDATA 'VOIDBREAKER\Saved'
 $t0 = Get-Date

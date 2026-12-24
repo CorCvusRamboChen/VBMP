@@ -274,13 +274,15 @@ function M.new(log, opts)
     end
 
     -- Every frame (ReceiveTick hook): only moves existing avatars to the interpolated puppet pose.
+    local LIE_DROP = 85                          -- as far as a downed player's own view goes (downed.lua)
     function V.frame(puppets)
         for id, v in pairs(V.peers) do
             local p = puppets.peers[id]
             if valid(v.actor) and p and p.cur then
                 local c = p.cur
+                local lie = p.lie or 0           -- downed: arms and gun come down with the body
                 pcall(function()
-                    v.actor:K2_SetActorLocationAndRotation({ X = c.X, Y = c.Y, Z = c.Z }, { Pitch = 0, Yaw = c.Yaw, Roll = 0 }, false, {}, true)
+                    v.actor:K2_SetActorLocationAndRotation({ X = c.X, Y = c.Y, Z = c.Z - LIE_DROP * lie }, { Pitch = 0, Yaw = c.Yaw, Roll = 0 }, false, {}, true)
                     v.actor.FirstPersonCamera:K2_SetRelativeRotation({ Pitch = c.Pitch or 0, Yaw = 0, Roll = 0 }, false, {}, true)
                 end)
             end

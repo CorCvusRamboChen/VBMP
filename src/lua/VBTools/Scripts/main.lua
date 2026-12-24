@@ -72,8 +72,11 @@ local function player()
     local pc = FindFirstOf("PC_LimaPlayerController_C")
     local char = nil
     if valid(pc) then pcall(function() char = pc.Pawn end) end
-    if valid(char) then return char end
-    return nil
+    if not valid(char) then return nil end
+    -- in the backpack (where our panel is) the controller has the map camera instead
+    local c = char:GetClass()
+    if valid(c) and c:GetFName():ToString() == "CH_MapViewCamera_C" then char = char.LimaCharacter end
+    return valid(char) and char or nil
 end
 
 ---------------------------------------------------------------------------------------------
