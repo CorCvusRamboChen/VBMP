@@ -1,5 +1,16 @@
 # 网络层
 
+## 3–4 人（0.16.0，`MOD_BUILD` 13）
+
+- 房主编号 1，其他人 2–4。编号由房主分配，客户端从 `WELCOME`（`"<s1i8"`）知道自己的编号
+- 每个客户端和房主之间各有一对通道文件：`VBMP_link_A2B.bin` / `B2A.bin`、`A2C` / `C2A`、`A2D` / `D2A`。客户端自己的电脑上始终用 B 那一对
+- 房主收到帧时，把发送者一栏改成这条通道的编号，客户端不能冒充别人
+- 星形：客户端只和房主通信，房主转发位置、装备、开火、标记、短语、给东西。`ROSTER` 43 告诉客户端房间里有谁，客户端只按它增减队友
+- 辅助进程最多接 3 个好友；断线的人回来时拿回原来的位置；第 5 个人收到"房间已满（最多 4 人）"
+- 邀请：Steam 的 `InviteUserToGame`，连接字符串 `vbmp_join=<房主 SteamID64>`，Steam 会把它放进朋友的游戏启动参数；朋友已经在游戏里时，靠 rich presence `vbmpinv`（房主写的被邀请名单）弹出提示
+- 主菜单里的开房提醒：辅助进程 `watch` 角色每隔几秒看一次好友的 rich presence，写进 `VBMP_steam_watch.txt`，进入联机就退出
+- 离线测试：`tools/ci/test_players.lua`（房主 + 3 个客户端）、`tools/ci/test_steam_helper.ps1`（谁收到哪个包），CI 都跑
+
 ## 默认：Steam P2P 辅助进程（2026-11-05 起，0.4.0）
 
 - **0.8.4（2026-11-06）起辅助进程以 Steam appid 480（Spacewar）运行**：第一次真实两账号联机，客户端找到房主、发了 80 多个包，一个回复都没有；房主一直"等待好友加入"。在 gaming PC 上，游戏和客户端辅助进程都在运行时，用游戏的 appid 2615540 给自己发 P2P 包 5 秒没收到，用 480 一秒收到。判断：同一账号同一 appid 的多个进程共用 P2P，包被别的进程读走了。`VBMP.ini` 的 `steam_appid=` 可以改回去（两边必须一样）。副作用：Steam 状态多显示"正在玩 Spacewar"
@@ -15,7 +26,7 @@
 - 接口来源：DLL 导出表（1089 个导出，含 `SteamAPI_SteamUser_v023`、`SteamAPI_SteamFriends_v017`、`SteamAPI_SteamNetworking_v006`、`SteamAPI_ManualDispatch_*`；DLL 里的接口版本字符串 `SteamUser023`/`SteamFriends017`/`SteamNetworking006`），参数签名对照 Steamworks.NET 自动生成的 NativeMethods.cs
 - 和游戏之间用通道文件交换（与 TCP 桥接相同）：房主写 `VBMP_link_A2B.bin`，客户端写 `VBMP_link_B2A.bin`
 - 发现：房主 rich presence `vbmp=host`，客户端 `vbmp=client`；客户端在好友里找 `host`，找不到时如果只有一个好友在玩 VOID/BREAKER 就连他；`VBMP.ini` 的 `host=<SteamID64>` 可以直接指定
-- 房主用手动回调分发处理 `P2PSessionRequest_t`（1202），只接受好友（`GetFriendRelationship` = 3）；只接一个队友
+- 房主用手动回调分发处理 `P2PSessionRequest_t`（1202），只接受好友（`GetFriendRelationship` = 3）；0.15.0 及以前只接一个队友
 - 生命周期：`Saved\VBMP_steam_session.txt` 写着 `<role> <token>`；内容变了、文件没了或游戏进程退出，辅助进程就退出（清掉 rich presence）。状态写 `VBMP_steam_status.txt`，日志写 `VBMP_steam.log`
 - 自测（2026-11-05，gaming PC，同一个 Steam 账号）：
   - 不开游戏时探测：初始化成功，SteamID 17 位，好友 86，rich presence 写入后能读回，给自己发的 P2P 包收到了
@@ -44,7 +55,7 @@
   - 连接时跳到发送文件里最后一个完整帧的边界：旧包不补发，流不会错位
 - 命令 `host`/`join`（热键 Ctrl+Shift+H/J、面板按钮）走这个通道；`lanhost`/`lanjoin` 仍是同机双开、不经过桥接
 - 同机测试桥接：实例 B 的通道文件放在 `Saved\VBMP_B\`，用 `tools/remote/bridge_pair.ps1` 在 gaming PC 上起一对桥接（127.0.0.1）
-- 只支持 2 人
+- 这条备用通道只支持 2 人
 - 连通性靠玩家自己解决：同一局域网；虚拟局域网（Tailscale / ZeroTier / Radmin VPN）；或者端口转发
 - Windows 防火墙默认挡住入站（2026-11-05 实测：笔记本连 gaming PC 的 27777 超时）。房主要运行 `firewall-allow.bat`，或在弹窗里点允许
 - TCP 自带可靠和有序，所以 `reliable` 标志在这条通道上没有作用；丢包时会有短暂卡顿

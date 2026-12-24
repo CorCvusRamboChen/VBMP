@@ -27,6 +27,9 @@ jobs:
         run: lua5.4 tools/ci/test_transport.lua
       - name: Assets that are still loading
         run: lua5.4 tools/ci/test_loading.lua
+      - name: Steam helper (who gets which packet)
+        shell: pwsh
+        run: ./tools/ci/test_steam_helper.ps1
       - name: PowerShell syntax
         shell: pwsh
         run: |

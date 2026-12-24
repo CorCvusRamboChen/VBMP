@@ -1,6 +1,6 @@
 # 架构（草案）
 
-> 这是 2026-11-04 开工时的草案。现在的实现全部是 UE4SS Lua 加一个 Steam 辅助进程，2 人联机；传输和消息见 `docs/networking.md`，每个系统由谁说了算见 `docs/coop-rules.md`。
+> 这是 2026-11-04 开工时的草案。现在的实现全部是 UE4SS Lua 加一个 Steam 辅助进程，最多 4 人联机；传输和消息见 `docs/networking.md`，每个系统由谁说了算见 `docs/coop-rules.md`。
 
 ## 总体
 

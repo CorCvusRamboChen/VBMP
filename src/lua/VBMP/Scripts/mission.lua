@@ -65,6 +65,7 @@ local CODE_START, CODE_DONE, CODE_INSERT, CODE_IN, CODE_OUT, CODE_FAIL, CODE_DON
 local RETRY_FOR, RETRY_EVERY = 90, 2     -- s: the actor may still be streaming in or the world loading
 local DONE_WAIT = 0.5
 local REMOTE_HOLD = 3.0          -- a teammate counts as in an extraction zone this long after its last CODE_IN
+local FINISH_HELP = 90          -- s a client whose upload is finished keeps the host's going
 -- A failed extraction (its countdown ran out: Failed? true) also runs StrongholdCompleted, so a
 -- "completed" hook call on a failed mission is sent as CODE_FAIL (dual test 2026-11-13: the host's
 -- failure was replayed as a success with loot on the client).
@@ -99,6 +100,7 @@ function M.new(log, opts)
     -- client removing what the mission just spawned crashed the game (access violation at the
     -- removal, dual test 2026-11-13). StopSpawner() once its defence has started.
     local spawnerStopped = {}
+    local uploading = {}           -- key -> when the upload was last seen running here
     local zoneT = 0
 
     local function localInside(a)
@@ -234,7 +236,7 @@ function M.new(log, opts)
 
     function S.worldChanged()
         S.out, S.inbox, S.retry, S.done, recent = {}, {}, {}, {}, {}
-        remoteIn, forced, resetPending, spawnerStopped = {}, {}, {}, {}
+        remoteIn, forced, resetPending, spawnerStopped, uploading = {}, {}, {}, {}, {}
         arenas = {}
     end
 
@@ -250,7 +252,7 @@ function M.new(log, opts)
         end
     end
 
-    function S.setRole(role) S.role = role; arenas = {}; S.out, S.inbox, S.retry, S.done = {}, {}, {}, {}; remoteIn, forced, resetPending, spawnerStopped = {}, {}, {}, {} end
+    function S.setRole(role) S.role = role; arenas = {}; S.out, S.inbox, S.retry, S.done = {}, {}, {}, {}; remoteIn, forced, resetPending, spawnerStopped, uploading = {}, {}, {}, {}, {} end
 
     function S.onRemote(cls, x, y, z, code, from)
         if #S.inbox < 16 then table.insert(S.inbox, { cls = cls, x = x, y = y, z = z, code = code, from = from }) end
@@ -274,6 +276,10 @@ function M.new(log, opts)
         if isArena(ev.cls) then return applyArena(a, ev.code) end
         local done = false
         pcall(function() done = a["Completed?"] == true end)
+        if done and (ev.code == CODE_DONE or ev.code == CODE_DONE_EARLIER or ev.code == CODE_FAIL) then
+            local q = a:K2_GetActorLocation()
+            uploading[keyOf(ev.cls, q.X, q.Y, q.Z, 0)] = nil       -- the host is done with it too
+        end
         if done then return true, (ev.code ~= CODE_IN and ev.code ~= CODE_OUT) and "already completed here" or nil end
         local l = a:K2_GetActorLocation()
         local zkey = keyOf(ev.cls, l.X, l.Y, l.Z, 0)
@@ -360,6 +366,39 @@ function M.new(log, opts)
             log(string.format("mission: %s %s here, telling the %s", ev.cls, WHAT[ev.code] or tostring(ev.code),
                 S.role == "host" and "clients" or "host"))
         end
+        local inbox = S.inbox
+        S.inbox = {}
+        for i = #S.retry, 1, -1 do
+            if now >= S.retry[i].nextTry then table.insert(inbox, table.remove(S.retry, i)) end
+        end
+        for _, ev in ipairs(inbox) do
+            local again = ev.nextTry ~= nil
+            local ok, what = apply(ev)
+            local quiet = ev.code == CODE_IN or ev.code == CODE_OUT
+            if ok then
+                S.stats.applied = S.stats.applied + 1
+                if what then log("mission: teammate's " .. ev.cls .. " -> " .. tostring(what)) end
+            elseif not quiet then
+                ev.firstTry = ev.firstTry or now
+                if now - ev.firstTry < RETRY_FOR and #S.retry < 32 then
+                    ev.nextTry = now + RETRY_EVERY
+                    table.insert(S.retry, ev)
+                    if not again then log("mission: " .. ev.cls .. " not applied yet (" .. tostring(what) .. "), trying again") end
+                else
+                    S.stats.missing = S.stats.missing + 1
+                    log("mission: " .. ev.cls .. " never applied: " .. tostring(what))
+                end
+            end
+            -- the host passes completions and extraction events on to the other clients. Starts only for
+            -- a boss: its arena has to start in every game (cutscene, gates, and the way in - its own
+            -- region sphere is 32 units wide). Four-player test 2026-12-24: the boss a client had
+            -- started ran for the host and that client, the two others stayed at the spawn point.
+            if S.role == "host" and (ev.code ~= CODE_START or isArena(ev.cls)) and not again then
+                send(ev.cls, ev.x, ev.y, ev.z, ev.code, ev.from)
+            end
+        end
+        -- After the inbox: a game that stood still for a few seconds must read the waiting
+        -- heartbeats before it decides that nobody is in the zone any more.
         -- extraction zones (see remoteIn above)
         zoneT = zoneT + dt
         if zoneT >= ZONE_EVERY then
@@ -375,6 +414,7 @@ function M.new(log, opts)
                     local key = keyOf(cls, l.X, l.Y, l.Z, 0)
                     seen[key] = true
                     if not done then
+                        pcall(function() if a.DataBankRef["StartedDefence?"] == true then uploading[key] = now end end)
                         if S.role == "client" and not spawnerStopped[key] then
                             local defending = false
                             pcall(function() defending = a.DataBankRef["StartedDefence?"] == true end)
@@ -414,45 +454,20 @@ function M.new(log, opts)
                         end
                     else
                         remoteIn[key], forced[key], resetPending[key] = nil, nil, nil
+                        -- Our copy finished first: say "in the zone" until the host's has too, or its
+                        -- upload stops at 85 % when nobody of the others stands there (2026-12-25).
+                        local since = uploading[key]
+                        if since and S.role == "client" and now - since < FINISH_HELP then
+                            send(cls, l.X, l.Y, l.Z, CODE_IN, nil)
+                        end
                     end
                 end
             end
             for key in pairs(remoteIn) do if not seen[key] and now - remoteIn[key] > 30 then remoteIn[key] = nil end end
         end
-        local inbox = S.inbox
-        S.inbox = {}
-        for i = #S.retry, 1, -1 do
-            if now >= S.retry[i].nextTry then table.insert(inbox, table.remove(S.retry, i)) end
-        end
-        for _, ev in ipairs(inbox) do
-            local again = ev.nextTry ~= nil
-            local ok, what = apply(ev)
-            local quiet = ev.code == CODE_IN or ev.code == CODE_OUT
-            if ok then
-                S.stats.applied = S.stats.applied + 1
-                if what then log("mission: teammate's " .. ev.cls .. " -> " .. tostring(what)) end
-            elseif not quiet then
-                ev.firstTry = ev.firstTry or now
-                if now - ev.firstTry < RETRY_FOR and #S.retry < 32 then
-                    ev.nextTry = now + RETRY_EVERY
-                    table.insert(S.retry, ev)
-                    if not again then log("mission: " .. ev.cls .. " not applied yet (" .. tostring(what) .. "), trying again") end
-                else
-                    S.stats.missing = S.stats.missing + 1
-                    log("mission: " .. ev.cls .. " never applied: " .. tostring(what))
-                end
-            end
-            -- the host passes completions and extraction events on to the other clients. Starts only for
-            -- a boss: its arena has to start in every game (cutscene, gates, and the way in - its own
-            -- region sphere is 32 units wide). Four-player test 2026-12-24: the boss a client had
-            -- started ran for the host and that client, the two others stayed at the spawn point.
-            if S.role == "host" and (ev.code ~= CODE_START or isArena(ev.cls)) and not again then
-                send(ev.cls, ev.x, ev.y, ev.z, ev.code, ev.from)
-            end
-        end
     end
 
-    function S.clear() S.role = nil; arenas = {}; S.out, S.inbox, S.retry, S.done = {}, {}, {}, {}; remoteIn, forced, resetPending, spawnerStopped = {}, {}, {}, {} end
+    function S.clear() S.role = nil; arenas = {}; S.out, S.inbox, S.retry, S.done = {}, {}, {}, {}; remoteIn, forced, resetPending, spawnerStopped, uploading = {}, {}, {}, {}, {} end
 
     return S
 end
