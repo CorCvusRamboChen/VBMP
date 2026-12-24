@@ -38,7 +38,9 @@ local GM_ADD = "/Game/ProjectLima/Blueprints/Modes/GM_LimaGameMode.GM_LimaGameMo
 -- BP_Weapon_SMG_C, DamageType_Normal_C)).
 local POINT_DAMAGE = "/Script/Engine.GameplayStatics:ApplyPointDamage"
 local ANY_DAMAGE = "/Script/Engine.GameplayStatics:ApplyDamage"
-local MAX_HIT = 100000
+-- Only against garbage. It was 100000, and a client's stronger hits did nothing at all: late builds
+-- reach that, a boss of the fifth zone has 100000 health per stage (four-player test 2026-12-24).
+local MAX_HIT = 1e12
 -- Every basic enemy bullet goes through the player controller's pool (VBTrace 2026-11-04:
 -- FireProjectileFromPool(Transform, Enum_EnemyProjectileType 0, AI_Controller_C)). A scripted call
 -- with ActorResponsible = nil spawns a real bullet that hurts the local player through
@@ -68,6 +70,7 @@ local function dist2(a, b) local dx, dy, dz = a.X - b.X, a.Y - b.Y, a.Z - b.Z; r
 local STATE_EVERY = 0.05
 local JUMP = 1500               -- units between two states (50 ms): a teleport
 local STATE_KEEPALIVE = 0.5     -- an enemy that has not moved or lost health is sent this often
+local MITE = "/Game/ProjectLima/Blueprints/Characters/Enemies/CH_AI_Mite.CH_AI_Mite_C"
 local ENEMY_BASE = "/Game/ProjectLima/Blueprints/Characters/Enemies/CH_AI_Base.CH_AI_Base_C"
 local BOSS_BASE = "/Game/ProjectLima/Blueprints/Characters/Enemies/Boss/CH_AI_Boss.CH_AI_Boss_C"
 local MONTAGE_PROXY = "/Script/AnimGraphRuntime.PlayMontageCallbackProxy:CreateProxyObjectForPlayMontage"
@@ -133,6 +136,7 @@ function M.new(log, hud)
         hostHits = {},           -- host: hit intents received, applied in hostTick
         hostShots = {},          -- host: enemy bullets seen by the fire hook, routed in hostTick
         clientShots = {},        -- client: bullets aimed at us, replayed in clientTick
+        noDrops = {},            -- host: actor address -> true: it died without dropping anything
         hostAnims = {},          -- host: montages / boss attacks seen by the hooks, sent in hostTick
         clientAnims = {},        -- client: the same, to replay in clientTick
         unknown = {},            -- client: id -> states received for an enemy we have no mirror of
@@ -269,6 +273,15 @@ function M.new(log, hud)
             local ok2 = pcall(RegisterHook, ENEMY_BASE .. ":PerformAttack", function(self, n) pcall(onAttack, self, n) end)
             pcall(LoadAsset, BOSS_BASE)
             local ok3 = pcall(RegisterHook, BOSS_BASE .. ":SpawnBossStageLoot", function(self) pcall(onStageLoot, self) end)
+            -- what a dying enemy drops: one that blew itself up drops nothing, for nobody
+            -- (the mite has its own copy of the function)
+            for _, c in ipairs({ ENEMY_BASE, MITE }) do
+                pcall(LoadAsset, c)
+                pcall(RegisterHook, c .. ":InitiateDeathEvent", function(self, bypass)
+                    if E.role ~= "host" then return end
+                    pcall(function() local a = self:get(); if valid(a) then E.noDrops[a:GetAddress()] = bypass:get() == true or nil end end)
+                end)
+            end
             E.animHooked = true
             log("enemies: animation hooks montage " .. tostring(ok1) .. ", attack " .. tostring(ok2) .. ", boss stage " .. tostring(ok3))
         end
@@ -437,7 +450,7 @@ function M.new(log, hud)
     -- hook has already queued (pendingAdds) belong to the new one.
     function E.hostWorldChanged()
         E.byId, E.idOf, E.props = {}, {}, {}
-        E.hostHits, E.hostShots, E.hostAnims = {}, {}, {}
+        E.hostHits, E.hostShots, E.hostAnims, E.noDrops = {}, {}, {}, {}
         E.hostAdoptPool(function() end)          -- nobody is in this world yet (session.lua, RESYNC)
     end
 
@@ -596,9 +609,12 @@ function M.new(log, hud)
         if timer < STATE_EVERY then return end
         timer = 0
         for id, e in pairs(E.byId) do
-            if valid(e.actor) and e.dead then
-                -- nothing more to say until the game removes it (then ENEMY_DESPAWN)
-            elseif valid(e.actor) then
+            local at = valid(e.actor) and e.dead and e.actor:K2_GetActorLocation()
+            if at and (at.X ~= 0 or at.Y ~= 0 or at.Z ~= 0) then
+                -- nothing more to say until the game removes the body (then ENEMY_DESPAWN). A removed
+                -- actor stays "valid", at the origin, until the next garbage collection: the clients
+                -- kept the body for up to a minute longer than the host.
+            elseif valid(e.actor) and not e.dead then
                 local l, r = e.actor:K2_GetActorLocation(), e.actor:K2_GetActorRotation()
                 local hp, maxHp = health(e.actor)
                 hp, maxHp = hp or -1, maxHp or -1
@@ -613,7 +629,7 @@ function M.new(log, hud)
                 if okL and alive == true then e.wasAlive = true end
                 if (okL and alive == false and e.wasAlive) or (empty and not e.boss) then
                     e.dead = true
-                    send("ENEMY_DEATH", true, id)
+                    send("ENEMY_DEATH", true, id, E.noDrops[e.actor:GetAddress()] and 1 or 0)
                     log("enemies: host #" .. id .. " died" .. (e.boss and " (boss)" or ""))
                 elseif empty and e.boss then
                     -- the end of a boss stage is not its death
@@ -764,9 +780,9 @@ function M.new(log, hud)
         end
     end
 
-    function E.clientOnDeath(id)
+    function E.clientOnDeath(id, noDrops)
         local e = E.byId[id]
-        if e then e.dieQueued = true else dropPending(id) end
+        if e then e.dieQueued, e.noDrops = true, noDrops == 1 else dropPending(id) end
     end
 
     function E.clientOnDespawn(id)
@@ -905,18 +921,19 @@ function M.new(log, hud)
                 if e.dieQueued and not e.dead then
                     e.dead = true
                     -- Co-op rule "everyone gets a copy" (user, 2026-11-05): the mirror drops loot in
-                    -- this client's own world (DeathEvent(BypassDrops? = false)), so every player
-                    -- picks up their own money/ammo/health. The host's enemy drops on the host.
+                    -- this client's own world (BypassDrops? = false), so every player picks up their
+                    -- own money/ammo/health. The host's enemy drops on the host.
+                    -- InitiateDeathEvent is what the game itself calls. DeathEvent (0.15.0 and earlier) is
+                    -- only the last part of it: loot and effects, but the enemy stayed "alive" and
+                    -- on its feet until the host's body was gone (traced 2026-12-24).
                     -- A boss copy still thinks it is in its first stage: DeathEvent would only move it on.
                     local ok, err = pcall(function()
                         if e.boss then
                             -- the boss's own way to die: FinalDeathEvent -> arena BossDefeated -> rewards, hatch
                             e.actor.Stage = 0
                             linkArena(e.actor)
-                            e.actor:InitiateDeathEvent(false, false)
-                            return
                         end
-                        e.actor:DeathEvent(not DROPS_ON_CLIENTS)
+                        e.actor:InitiateDeathEvent(e.noDrops or not DROPS_ON_CLIENTS, false)
                     end)
                     log("enemies: mirror #" .. id .. " death " .. (ok and "played" or ("FAILED: " .. tostring(err))))
                 end

@@ -49,7 +49,6 @@
 local M = {}
 
 local POLL_MS = 50
-local DT = POLL_MS / 1000
 local HUD_CLASS = "WBP_PlayerIcons_C"
 local INVENTORY_CLASS = "WBP_PlayerInventoryMain_C"
 local SLOT_CLASS = "WBP_Button_InventorySlot_C"
@@ -72,6 +71,8 @@ local TAG_TOP, TAG_BOTTOM = 0.14, 0.72   -- ... and between these shares of its 
 local TOAST_MAX = 5
 local TOAST_WIDTH = 520
 local MARK_SECONDS = 10
+local SAY_SECONDS = 5
+local WHEEL_W, WHEEL_H = 250, 130 -- half axes of the ring of phrases
 local TOAST_SECONDS = 5
 local CURSOR_LERP = 0.5
 
@@ -87,6 +88,7 @@ M.COLOR = {
 local C = M.COLOR
 local PALETTE = { rgba(0.1, 0.75, 1.0), rgba(1.0, 0.35, 0.05), rgba(0.9, 0.25, 0.8), rgba(1.0, 0.8, 0.1) }
 local BG = rgba(0.0, 0.0, 0.0, 0.45)
+local BLACK = rgba(0.0, 0.0, 0.0)
 local ui = require("gameui")
 
 local api
@@ -102,6 +104,9 @@ local mates = {}                   -- id -> fields (see M.setTeammate) + color, 
 local nextOrder = 0
 local cursors = {}                 -- id -> { x, y, tx, ty, visible, drag }
 local worldPos = {}                -- id -> { x, y, z }
+local said = {}                    -- id -> { text, born }: shown behind the name for a while
+local wheelOf = nil                -- function: the open phrase wheel { pick } or nil (quick.lua)
+local phrases = {}
 local marks = {}                   -- id ("me" = ours) -> { x, y, z, kind, born }
 local localDown = nil              -- { reviver, progress, out }
 local reviveAction = nil           -- { name, progress }
@@ -121,7 +126,9 @@ local function warnOnce(key, msg)
     if not warned[key] then warned[key] = true; log(msg) end
 end
 local function clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
-local function now() return ticks * DT end
+-- Real time: counting ticks made a note stay up seven times too long at 3 frames a second (dual test
+-- 2026-12-24). clock() is wall time in Windows' C library.
+local function now() return os.clock() end
 
 local function cls(name)
     if not valid(classes[name]) then classes[name] = StaticFindObject("/Script/UMG." .. name) end
@@ -585,7 +592,8 @@ local function updateTags()
             x, y, inside, onScreen = project(pc, scr, p.x, p.y, p.z)
             usable = x ~= nil
         end
-        local visible = usable and (inside or m.downed)
+        local talks = said[id] and now() - said[id].born < SAY_SECONDS
+        local visible = usable and (inside or m.downed or talks)
         local tag = (visible or H.tags[id]) and ensureTag(id)
         if tag then
             show(tag.border, visible)
@@ -593,6 +601,8 @@ local function updateTags()
                 if not inside then x, y = toEdge(scr, x, y, onScreen) end
                 local label = m.name or "?"
                 local color = m.color
+                local s = said[id]
+                if s and now() - s.born < SAY_SECONDS then label = label .. "：" .. s.text end
                 if m.downed then
                     local dist = myLoc and string.format("　%dm", metres(myLoc, p.x, p.y, p.z)) or ""
                     label, color = "倒地　" .. label .. dist, C.red
@@ -603,6 +613,51 @@ local function updateTags()
         end
     end
     updateMarks(pc, scr, myLoc)
+end
+
+---------------------------------------------------------------------------------------------
+-- the wheel of phrases (quick.lua): a ring in the middle of the screen, the chosen one lime
+
+local function buildWheel()
+    local tree = H.host.WidgetTree
+    local c = new(H, "CanvasPanel")
+    local s = H.layer:AddChildToCanvas(c)
+    s:SetAnchors({ Minimum = { X = 0.5, Y = 0.5 }, Maximum = { X = 0.5, Y = 0.5 } })
+    s:SetAlignment({ X = 0.5, Y = 0.5 })
+    s:SetSize({ X = 2 * WHEEL_W + 260, Y = 2 * WHEEL_H + 80 })
+    s:SetZOrder(40)
+    local w = { root = c, items = {} }
+    for i, str in ipairs(phrases) do
+        local a = (i - 1) * 2 * math.pi / #phrases
+        local tb = text(H, str, 18, C.white)
+        local o = new(H, "Overlay")
+        local ground = ui.image(tree, nil, nil, rgba(0, 0, 0, 0.7))
+        ui.oadd(o, ground, nil, "fill", "fill")
+        ui.oadd(o, ui.image(tree, ui.PATHS.thin, { 0.3, 0.9, 0.3, 0.9 }, C.white), nil, "fill", "fill")
+        ui.oadd(o, tb.w, { 16, 8, 16, 9 }, "center", "center")
+        place(c, o, 0.5, 0.5, 0.5, 0.5, math.sin(a) * WHEEL_W, -math.cos(a) * WHEEL_H)
+        w.items[i] = { text = tb, ground = ground }
+    end
+    local hint = text(H, "松开就发送", 13, C.grey)
+    place(c, hint.w, 0.5, 0.5, 0.5, 0.5, 0, 0)
+    return w
+end
+
+local function updateWheel()
+    local open = wheelOf and wheelOf() or nil
+    if not open then
+        if H.wheel then show(H.wheel.root, false) end
+        return
+    end
+    H.wheel = H.wheel or buildWheel()
+    show(H.wheel.root, true)
+    if open.pick == H.wheel.pick then return end
+    H.wheel.pick = open.pick
+    for i, it in ipairs(H.wheel.items) do
+        local on = i == open.pick
+        setText(it.text, it.text.s, on and BLACK or C.white)
+        pcall(function() it.ground:SetBrushColor(on and C.blue or rgba(0, 0, 0, 0.7)) end)
+    end
 end
 
 ---------------------------------------------------------------------------------------------
@@ -621,7 +676,7 @@ local function attachHud()
     H.font = fontFrom(function() return H.host.VoidCoins.Font end)
     H.layer = makeLayer(H)
     if not H.layer then return false end
-    H.tags, H.marks = {}, {}
+    H.tags, H.marks, H.wheel = {}, {}, nil
 
     H.team = new(H, "VerticalBox")
     place(H.layer, H.team, 0, 0.36, 0, 0, LEFT, 0, 20)
@@ -672,6 +727,7 @@ local function tickHud()
     updateTeam()
     updateCenter()
     updateToasts()
+    updateWheel()
     updateStatus()
     if ticks - framedAt > 2 then updateTags() end     -- main.lua is not calling M.frame()
 end
@@ -894,7 +950,7 @@ function M.removeTeammate(id)
 end
 
 function M.clear()
-    mates, cursors, worldPos, marks = {}, {}, {}, {}
+    mates, cursors, worldPos, marks, said = {}, {}, {}, {}, {}
     localDown, reviveAction, reviveHint, statusText = nil, nil, nil, nil
 end
 
@@ -916,6 +972,18 @@ end
 -- Someone points at a place: id = teammate or "me"; kind 1 = an enemy. A new mark replaces the
 -- sender's last one.
 function M.addMark(id, x, y, z, kind) marks[id] = { x = x, y = y, z = z, kind = kind or 0, born = now() } end
+
+-- Somebody (id, or "me") says phrase number n: a line on the left, and behind their name.
+function M.say(id, n)
+    local str = phrases[n]
+    if not str then return end
+    local m = mates[id]
+    said[id] = { text = str, born = now() }
+    M.notify((m and m.name or "你") .. "：" .. str, m and m.color or C.white, SAY_SECONDS)
+end
+
+-- The phrases, and a function that returns the open wheel (quick.lua).
+function M.setWheel(list, get) phrases, wheelOf = list, get end
 
 -- Where a teammate's name goes (puppets.lua: just above the body); x = nil hides the tag.
 function M.setTeammateWorldPos(id, x, y, z)

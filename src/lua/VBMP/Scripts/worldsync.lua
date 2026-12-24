@@ -17,13 +17,14 @@
 local M = {}
 
 local SAVES = (os.getenv("LOCALAPPDATA") or ".") .. "\\VOIDBREAKER\\Saved\\SaveGames\\"
-local CLIENT_SLOT = "VBMP_client"
+local guard = require("saveguard")
 local CHUNK = 30000          -- localfile frames are "<s2" (max 65535 bytes)
 local MENU = "/Game/ProjectLima/Levels/Menu/LV_LimaMainMenu"
 local CONTINUE = "BndEvt__WBP_PlayMenu_BTN_Continue_K2Node_ComponentBoundEvent_4_CommonButtonBaseClicked__DelegateSignature"
 local STEP_TIMEOUT = 90
 local SAVE_WAIT = 2.0        -- s to wait for the game to write its save file
-local SETTLED = 20           -- s in a level before the host's current state is saved for a joining client
+local SETTLED = 20           -- s in a level after which the host's state can be saved in any case
+local READY_WAIT = 40        -- s to wait for that before the last save is sent as it is
 
 local gvas = require("gvas")
 
@@ -90,35 +91,66 @@ function M.new(log)
 
     function W.setRole(role)
         W.role, W.rx, W.phase, W.lastLoaded, W.outgoing = role, nil, nil, 0, {}
-        W.backpackTaken = false
+        W.backpackTaken, W.saved = false, nil
     end
 
     -- Host: save now and send the slot file to one client. sendTo(id, total, offset, bytes).
-    function W.hostSendTo(sendTo)
-        local gi = FindFirstOf("GI_LimaGameInstance_C")
-        if not valid(gi) then log("worldsync: no game instance"); return end
-        local slot = "LimaSaveGame"
-        pcall(function() slot = gi.SlotName:ToString() end)
-        local before = readFile(SAVES .. slot .. ".sav")
-        -- SaveGameData writes the save object as the game's last MasterSave left it: a friend joining
-        -- in the middle of a level got the backpack from back then. Only in a settled world: right
-        -- after a level change the character may still be loading, and the game has just saved anyway.
-        pcall(function()
-            local me = require("aggro").localPlayer()
-            local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
-            if valid(me) and not inMenu() and me.Health > 0 and gs:GetRealTimeSeconds(me) > SETTLED then
+    function W.hostSendTo(sendTo) table.insert(W.outgoing, { sendTo = sendTo, asked = now }) end
+
+    -- Host: does a save made now hold this level? A new zone's missions, shops and chests are drawn
+    -- at random when it is generated, and the game puts the result into its save only at the next
+    -- MasterSave, which can be minutes later. The save sent right after a zone change was the one
+    -- from before the change (87 KB instead of 200), and every client drew missions of its own:
+    -- four different sets in the four-player test of 2026-12-24, so nobody had the same objectives.
+    -- Too early is dangerous as well: MasterSave writes the character as it is, and while that is still
+    -- being loaded it would empty the host's own backpack. So its things must be there first.
+    local function savable()
+        local me = require("aggro").localPlayer()
+        local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+        if not valid(me) or not valid(gs) or type(me.Health) ~= "number" or me.Health <= 0 then return false end
+        local age = gs:GetRealTimeSeconds(me)
+        if age > SETTLED then return true end
+        local gm = gs:GetGameMode(me)
+        if age < 2 or not valid(gm) or gm["HasGeneratedPlayerWorld?"] ~= true or gm["IsGeneratingWorld?"] == true then return false end
+        local old = FindFirstOf("GI_LimaGameInstance_C").LatestSaveGame
+        return valid(old) and valid(me.CurrentlyEquipedWeapon) and me.VoidCoins >= old.VoidCoins
+            and me.InventorySlots:GetArrayNum() >= old.InventorySlots:GetArrayNum()
+    end
+
+    -- MasterSave first: SaveGameData alone writes the save object as the last MasterSave left it (a
+    -- friend joining in the middle of a level got the backpack from back then). One save serves all
+    -- the clients that wait for it.
+    local function saveFor(o, gi)
+        if W.saved and now - W.saved.at < 3 then o.slot, o.before, o.at = W.saved.slot, W.saved.before, W.saved.at; return end
+        o.slot, o.at = "LimaSaveGame", now
+        pcall(function() o.slot = gi.SlotName:ToString() end)
+        o.before = readFile(SAVES .. o.slot .. ".sav")
+        if not inMenu() then
+            local ok, ready = pcall(savable)
+            if ok and ready then
                 gi:MasterSave()
-                log("worldsync: saved the current state first")
+                local n = nil
+                pcall(function() n = gi.LatestSaveGame.ObjectSaveData:GetArrayNum() end)
+                log(string.format("worldsync: saved the current state first (%s places and chests)", tostring(n)))
+            else
+                log("worldsync: this level could not be saved yet, sending the last save" .. (ok and "" or (": " .. tostring(ready))))
             end
-        end)
+        end
         pcall(function() gi:SaveGameData(false) end)
-        table.insert(W.outgoing, { sendTo = sendTo, slot = slot, before = before, at = now })
+        W.saved = { slot = o.slot, before = o.before, at = now }
     end
 
     -- The game writes the file in the background: 180 ms later in the test. Read at once, it was
     -- always the save before this one (0.13.0 and earlier, dual test 2026-12-24). So: when the file has
     -- changed and is the same twice in a row, or after SAVE_WAIT (nothing new to save).
     local function outgoingTick(o)
+        if not o.slot then
+            local gi = FindFirstOf("GI_LimaGameInstance_C")
+            if not valid(gi) then log("worldsync: no game instance"); return true end
+            local ok, ready = pcall(savable)
+            if inMenu() or ok and ready or now - o.asked > READY_WAIT then saveFor(o, gi) end
+            return false
+        end
         local data = readFile(SAVES .. o.slot .. ".sav")
         local fresh = data and data ~= o.before and data == o.last
         o.last = data
@@ -156,7 +188,7 @@ function M.new(log)
         if #data ~= total then log("worldsync: bad transfer size " .. #data .. "/" .. total); return end
         -- Our own save (saveguard copied the real one to the client slot) + the host's layout,
         -- and on the first load of the session the host's backpack too (BACKPACK above).
-        local base = readFile(SAVES .. CLIENT_SLOT .. ".sav")
+        local base = readFile(SAVES .. guard.clientSlot .. ".sav")
         if base then
             local first = not W.backpackTaken
             local merged, kept, taken = gvas.splice(base, data, first and JOIN_TAKE or LAYOUT)
@@ -169,8 +201,8 @@ function M.new(log)
                 log("worldsync: splice failed (" .. tostring(kept) .. "), using the host save as is")
             end
         end
-        local f = io.open(SAVES .. CLIENT_SLOT .. ".sav", "wb")
-        if not f then log("worldsync: cannot write " .. CLIENT_SLOT .. ".sav"); return end
+        local f = io.open(SAVES .. guard.clientSlot .. ".sav", "wb")
+        if not f then log("worldsync: cannot write " .. guard.clientSlot .. ".sav"); return end
         f:write(data)
         f:close()
         log(string.format("worldsync: got the host save (%d bytes), loading the host world", #data))
@@ -210,11 +242,11 @@ function M.new(log)
             local menu = require("gameui").playMenu()
             local gi = FindFirstOf("GI_LimaGameInstance_C")
             if valid(menu) and valid(gi) then
-                gi.SlotName = CLIENT_SLOT
+                gi.SlotName = guard.clientSlot
                 pcall(function() gi:LoadGameData(false) end)
                 menu[CONTINUE](menu, menu.BTN_Continue)
                 W.phase, W.phaseAt = "loading", now
-                log("worldsync: Continue pressed on " .. CLIENT_SLOT)
+                log("worldsync: Continue pressed on " .. guard.clientSlot)
             end
         elseif W.phase == "loading" then
             if not inMenu() and valid(FindFirstOf("PC_LimaPlayerController_C")) then

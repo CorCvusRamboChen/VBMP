@@ -442,8 +442,13 @@ function M.new(log, opts)
                     log("mission: " .. ev.cls .. " never applied: " .. tostring(what))
                 end
             end
-            -- the host passes completions and extraction events on to the other clients
-            if S.role == "host" and ev.code ~= CODE_START and not again then send(ev.cls, ev.x, ev.y, ev.z, ev.code, ev.from) end
+            -- the host passes completions and extraction events on to the other clients. Starts only for
+            -- a boss: its arena has to start in every game (cutscene, gates, and the way in - its own
+            -- region sphere is 32 units wide). Four-player test 2026-12-24: the boss a client had
+            -- started ran for the host and that client, the two others stayed at the spawn point.
+            if S.role == "host" and (ev.code ~= CODE_START or isArena(ev.cls)) and not again then
+                send(ev.cls, ev.x, ev.y, ev.z, ev.code, ev.from)
+            end
         end
     end
 

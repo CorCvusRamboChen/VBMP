@@ -21,7 +21,7 @@ if ($left) { "still running, not started by the test: $($left.Id -join ', ')" }
 $aside = Join-Path $env:USERPROFILE 'vbmp\dual_aside'
 if ((Test-Path $aside) -and -not $left) {
     $games = Join-Path $env:LOCALAPPDATA 'VOIDBREAKER\Saved\SaveGames'
-    foreach ($n in 'VBMP_client.sav', 'VBMP_client_pending.txt') {
+    foreach ($n in 'VBMP_client.sav', 'VBMP_client_pending.txt', 'VBMP_client_C.sav', 'VBMP_client_pending_C.txt', 'VBMP_client_D.sav', 'VBMP_client_pending_D.txt') {
         Remove-Item (Join-Path $games $n) -ErrorAction SilentlyContinue      # the test's own
         if (Test-Path (Join-Path $aside $n)) { Move-Item (Join-Path $aside $n) $games }
     }

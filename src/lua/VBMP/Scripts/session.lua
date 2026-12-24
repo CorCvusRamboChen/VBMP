@@ -18,7 +18,7 @@ local T = codec.T
 
 local M = {}
 
-M.MOD_BUILD = 12                 -- bump when the protocol or sync behaviour changes (2: 0.3.0, messages 12-26; 3: 0.6.0, STORY 27; 4: 0.7.0, REGION 28, TRAV 29; 5: 0.8.0, MISSION 30; 6: 0.9.0, PLAYER_GEAR 31, PLAYER_FIRE 32; 7: 0.10.0, LOG_REQ 33, LOG_CHUNK 34, backpack copied on join; 8: 0.11.0, BOSS_BAR 35; 9: 0.12.0, MISSION codes 3-5 for extractions; 10: 0.13.0, ABILITY 36; 11: 0.14.0, RESYNC 37, ENEMY_ANIM 38, GAME_INFO 39, MISSION code 7; 12: 0.15.0, REVIVING 41, MARK 42)
+M.MOD_BUILD = 13                 -- bump when the protocol or sync behaviour changes (2: 0.3.0, messages 12-26; 3: 0.6.0, STORY 27; 4: 0.7.0, REGION 28, TRAV 29; 5: 0.8.0, MISSION 30; 6: 0.9.0, PLAYER_GEAR 31, PLAYER_FIRE 32; 7: 0.10.0, LOG_REQ 33, LOG_CHUNK 34, backpack copied on join; 8: 0.11.0, BOSS_BAR 35; 9: 0.12.0, MISSION codes 3-5 for extractions; 10: 0.13.0, ABILITY 36; 11: 0.14.0, RESYNC 37, ENEMY_ANIM 38, GAME_INFO 39, MISSION code 7; 12: 0.15.0, REVIVING 41, MARK 42; 13: 0.16.0, WELCOME with the player's id, ROSTER 43, SAY 44, GIVE 45, GIVE_REPLY 46)
 local SEND_RATE = 1 / 30
 local HELLO_EVERY = 1.0
 local HELLO_GIVE_UP = 30.0
@@ -46,6 +46,9 @@ local WORLD_KINDS = {}
 for _, k in ipairs({ "ENEMY_SPAWN", "ENEMY_STATE", "ENEMY_DESPAWN", "ENEMY_DEATH", "ENEMY_SHOT", "ENEMY_ANIM", "ENEMY_HIT",
     "DST_BREAK", "DST_HIT", "RADIAL", "PLAYER_HIT", "INTERACT", "STORY", "REGION", "MISSION", "BOSS_BAR", "ABILITY",
     "PLAYER_FIRE" }) do WORLD_KINDS[T[k]] = true end
+
+-- Why somebody left, for the player.
+local WHY = { ["said bye"] = "", ["left"] = "", ["timed out"] = "（掉线）" }
 
 local function valid(o) return o ~= nil and o:IsValid() end
 local function str(v)
@@ -106,6 +109,8 @@ function M.new(opts)
     local abilities = opts.abilities
     local bossbar = opts.bossbar
     local peerlogs = opts.peerlogs
+    local give = opts.give                  -- items and credits between players (give.lua)
+    local rosterDirty = false
     local loadsBase = worldsync and worldsync.stats.loads or 0
     local lastDownFlag = 0
     local lastMaxHp = nil
@@ -165,6 +170,7 @@ function M.new(opts)
             S.dropped[id] = nil
             p = { name = name, lastSeen = S.now }
             S.peers[id] = p
+            rosterDirty = true
             log(string.format("peer joined: %s (%s)", tostring(name), tostring(id)))
             H("notify", tostring(name or "玩家") .. " 加入了")
         end
@@ -179,7 +185,9 @@ function M.new(opts)
         local levelAtDrop = S.peers[id] and S.peers[id].level or nil
         if S.peers[id] then
             log(string.format("peer left: %s (%s) - %s", tostring(S.peers[id].name), tostring(id), why))
-            H("notify", tostring(S.peers[id].name) .. " 离开了（" .. why .. "）")
+            if WHY[why] then H("notify", tostring(S.peers[id].name) .. " 离开了" .. WHY[why]) end
+            rosterDirty = true
+            if give then pcall(give.peerGone, id) end
         end
         S.peers[id] = nil
         if S.mode == "host" and why == "timed out" then S.dropped[id] = 0 end
@@ -295,8 +303,39 @@ function M.new(opts)
         end
     end
 
+    -- A client learns of the other clients from the host's ROSTER, so their names are there first.
     local function knownPeer(sender)
-        return S.peers[sender] or (S.mode == "client" and addPeer(sender, nil)) or nil
+        return S.peers[sender] or (S.mode == "client" and sender == S.hostId and addPeer(sender, nil)) or nil
+    end
+
+    -- Host: who is here, to every client (0.16.0: more than one client).
+    local function sendRoster()
+        rosterDirty = false
+        for id in pairs(S.peers) do
+            local lines = {}
+            for other, p in pairs(S.peers) do
+                if other ~= id then
+                    lines[#lines + 1] = string.format("%d\t%d\t%s", other, p.rtt and math.floor(p.rtt + 0.5) or -1,
+                        (tostring(p.name):gsub("[\t\n]", " ")))
+                end
+            end
+            send(id, T.ROSTER, true, table.concat(lines, "\n"))
+        end
+    end
+
+    local function onRoster(text)
+        local here = {}
+        for id, ping, name in text:gmatch("(%d+)\t(%-?%d+)\t([^\n]*)") do
+            id, ping = math.tointeger(tonumber(id)), tonumber(ping)
+            if id ~= tr.selfId and id ~= S.hostId then
+                here[id] = true
+                addPeer(id, name).rtt = ping >= 0 and ping or nil
+                H("setTeammate", id, { ping = ping >= 0 and ping or false })
+            end
+        end
+        for id in pairs(S.peers) do
+            if id ~= S.hostId and not here[id] then dropPeer(id, "left") end
+        end
     end
 
     -----------------------------------------------------------------------------------------
@@ -399,6 +438,7 @@ function M.new(opts)
         if peerlogs then pcall(peerlogs.clear) end
         if bossbar then pcall(bossbar.clear) end
         if damagesync then pcall(damagesync.clear) end
+        if give then pcall(give.clear) end
         if tr.flush then pcall(tr.flush) end          -- the BYEs above
         H("setStatus", nil)
         H("clear")
@@ -481,9 +521,11 @@ function M.new(opts)
                 return
             end
             tr.accept(sender)
+            -- somebody else in a place that was not given up properly
+            if S.peers[sender] and S.peers[sender].name ~= b then dropPeer(sender, "replaced") end
             local isNew = S.peers[sender] == nil
             addPeer(sender, b)
-            send(sender, T.WELCOME, true, S.selfName)
+            send(sender, T.WELCOME, true, S.selfName, sender)
             -- saves and the like only once someone really joined (user request 2026-11-13)
             if isNew and opts.onPeerJoined then pcall(opts.onPeerJoined, sender) end
             if isNew and peerlogs then send(sender, T.LOG_REQ, true, 1) end
@@ -507,6 +549,8 @@ function M.new(opts)
                 if not ok then log("worldsync send failed: " .. tostring(err)) end
             end
         elseif kind == T.WELCOME and S.mode == "client" then
+            if sender ~= S.hostId then return end
+            tr.selfId = b
             if S.state ~= "connected" then
                 log("connected to host " .. tostring(a))
                 if S.reconnectUntil then
@@ -539,7 +583,7 @@ function M.new(opts)
             end
             log("rejected by host: " .. tostring(a))
         elseif kind == T.STATE then
-            local p = S.peers[sender] or (S.mode == "client" and addPeer(sender, nil)) or nil
+            local p = knownPeer(sender)
             if not p then return end
             p.lastSeen, p.stateAt = S.now, S.now
             p.pos = { X = b, Y = c, Z = d }          -- enemies.lua picks shot targets from these
@@ -562,7 +606,7 @@ function M.new(opts)
                 for id in pairs(S.peers) do if id ~= sender then sendRaw(id, bytes, true) end end
             end
         elseif kind == T.LEVEL then
-            local p = S.peers[sender] or (S.mode == "client" and addPeer(sender, nil)) or nil
+            local p = knownPeer(sender)
             if not p then return end
             if p.level ~= a then log(string.format("%s is in %s", tostring(p.name), tostring(a))) end
             p.level = a
@@ -595,7 +639,7 @@ function M.new(opts)
             if S.mode ~= "client" or sender ~= S.hostId or not enemies then return end
             if kind == T.ENEMY_SPAWN then enemies.clientOnSpawn(a, b, c, d, e, f)
             elseif kind == T.ENEMY_STATE then enemies.clientOnState(S.now, a, b, c, d, e, f, g)
-            elseif kind == T.ENEMY_DEATH then enemies.clientOnDeath(a)
+            elseif kind == T.ENEMY_DEATH then enemies.clientOnDeath(a, b)
             elseif kind == T.ENEMY_SHOT then enemies.clientOnShot(a, b, c, d, e, f, g)
             elseif kind == T.ENEMY_ANIM then enemies.clientOnAnim(a, b, c, d, e, f)
             else enemies.clientOnDespawn(a) end
@@ -659,6 +703,18 @@ function M.new(opts)
                 H("addMark", sender, a, b, c, d)
             end
             relay(sender, bytes, true)
+        elseif kind == T.ROSTER then
+            if S.mode == "client" and sender == S.hostId and S.state == "connected" then onRoster(a) end
+        elseif kind == T.SAY then
+            if not knownPeer(sender) then return end
+            H("say", sender, a)
+            relay(sender, bytes, true)
+        elseif kind == T.GIVE or kind == T.GIVE_REPLY then
+            local p = knownPeer(sender)
+            if not p or not give then return end
+            if a == tr.selfId then
+                if kind == T.GIVE then give.onGive(sender, p.name, b, c, d, e) else give.onReply(sender, p.name, b, c) end
+            elseif S.mode == "host" and S.peers[a] then sendRaw(a, bytes, true) end
         elseif kind == T.WORLD_SAVE then
             if worldsync and S.mode == "client" and sender == S.hostId then
                 -- After a reconnect the host sends its save again (we are new to it). If we never
@@ -834,10 +890,12 @@ function M.new(opts)
             end
         end
 
-        -- targets: everyone; ready: those in the same world as us (host only, see WORLD_KINDS)
-        local targets, ready = {}, {}
+        -- targets: everyone we talk to (a client: the host alone, which passes things on); ready:
+        -- those in the same world as us (host only, see WORLD_KINDS)
+        local targets, ready, others = {}, {}, 0
         for id, p in pairs(S.peers) do
-            table.insert(targets, id)
+            others = others + 1
+            if S.mode ~= "client" or id == S.hostId then table.insert(targets, id) end
             if p.synced then table.insert(ready, id) end
         end
 
@@ -954,6 +1012,13 @@ function M.new(opts)
             })
             if not ok then log("downed tick failed: " .. tostring(err)) end
         end
+        if give and S.mode ~= "loopback" then
+            -- not into a world this client is about to leave: the host's save replaces its backpack
+            local ok, err = pcall(give.tick, dt, S.mode == "host" or S.synced, function(id, kind, ...)
+                send(S.mode == "host" and id or S.hostId, T[kind], true, id, ...)
+            end)
+            if not ok then log("give tick failed: " .. tostring(err)) end
+        end
         if damagesync and (S.mode == "host" or (S.mode == "client" and S.hostId)) then
             local near = {}
             for id, p in pairs(S.peers) do
@@ -976,13 +1041,15 @@ function M.new(opts)
         timers.status = timers.status + dt
         if timers.status >= 1 then
             timers.status = 0
-            H("setStatus", #targets > 0 and string.format("联机 · %d 人", #targets + 1)
+            H("setStatus", others > 0 and string.format("联机 · %d 人", others + 1)
                 or S.mode == "host" and "联机 · 等待好友" or "联机 · 正在连接")
         end
 
+        if S.mode == "host" and rosterDirty then sendRoster() end
         timers.level = timers.level + dt
         if lastLevelSent and timers.level >= LEVEL_EVERY then
             timers.level = 0
+            if S.mode == "host" then sendRoster() end
             for _, id in ipairs(targets) do send(id, T.LEVEL, true, lastLevelSent) end
         end
 

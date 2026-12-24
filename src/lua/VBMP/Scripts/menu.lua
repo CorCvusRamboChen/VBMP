@@ -2,7 +2,8 @@
 -- A ">> 联机" button sits between the game's own buttons in the main menu and in the pause menu; it
 -- opens a full screen of the game's menu stack (gameui.lua), so Esc / B goes back like everywhere.
 --   not connected: 开房, 加入好友 (friends hosting over Steam), 存档备份 (main menu), 帮助与日志
---   connected:     队伍 (who is here, health, ping), 离开联机, 帮助与日志
+--   connected:     队伍 (who is here, health, ping, giving things), 邀请好友 (host), 离开联机, 帮助与日志
+--   invited:       a friend's invitation, over the main menu
 -- It replaces the blue panel of 0.3.0-0.14.0. Everything here goes through `api` (main.lua).
 --
 -- Fields used (CXXHeaderDump 26948067): WBP_PauseMenu_Main_C.ParentStack, WBP_PauseMenu_C.BTN_Settings_1;
@@ -33,6 +34,9 @@ local scr = nil                   -- the open screen: { w, tree, left, body, liv
 local page = nil
 local message = ""
 local asking = nil                -- key of the button that waits for its second click
+local giveTo = nil                -- the teammate on the give page: { id, name }
+local sheet = 1                   -- which part of a long list is shown (give, invite)
+local invitedBy = nil             -- the friend whose invitation is shown
 local entries = {}                -- addresses of our buttons in the game's menus
 local C = ui.COLOR
 
@@ -160,13 +164,115 @@ local function pageTeam(t)
         local state = ui.text(scr.tree, "", 16)
         local ping = ui.text(scr.tree, "", 16, { color = C.grey })
         scr.live.members[m.id] = { state = state, ping = ping }
-        row(name, { ui.sized(scr.tree, state, 200), ui.sized(scr.tree, ping, 90) })
+        local cells = { ui.sized(scr.tree, state, 200), ui.sized(scr.tree, ping, 90) }
+        if not m.me and not api.inMenu() then
+            cells[3] = smallButton("给东西", function() giveTo = { id = m.id, name = m.name }; sheet = 1; page = "give" end)
+        end
+        row(name, cells)
     end
     if t.mode == "host" and #t.members < 2 then
-        line("好友在主菜单或暂停菜单点「联机 → 加入好友」，就能看到你的房间。两个人都要装同一版本的 VBMP，Steam 要开着。", C.grey, 16, 12)
+        line("点左边的「邀请好友」，或者让好友点「联机 → 加入好友」。最多 4 个人，每个人都要装同一版本的 VBMP，Steam 要开着。", C.grey, 16, 12)
     elseif t.failed then
         line("可以先「离开联机」，再重新加入。", C.grey, 16, 12)
     end
+end
+
+-- Two columns of small things: { text, widget }
+local function grid(cells)
+    for i = 1, #cells, 2 do
+        local h = ui.make(scr.tree, "HorizontalBox")
+        for k = i, math.min(i + 1, #cells) do
+            local c = ui.make(scr.tree, "HorizontalBox")
+            ui.hadd(c, ui.text(scr.tree, cells[k][1], 17), { 0, 0, 8, 0 }, "left", "center", 1)
+            if cells[k][2] then ui.hadd(c, cells[k][2]) end
+            ui.hadd(h, ui.sized(scr.tree, c, PANEL_TEXT / 2 - 20, 44), { 0, 0, k == i and 40 or 0, 0 })
+        end
+        ui.vadd(scr.body, h, { 0, 2, 0, 2 })
+    end
+end
+
+-- As much of a name as fits into half the panel.
+local function short(name)
+    local width, cut = 0, nil
+    for at, c in utf8.codes(name, true) do
+        width = width + (c > 0x2000 and 2 or 1)
+        if width > 24 then cut = at; break end
+    end
+    return cut and name:sub(1, cut - 1) .. "…" or name
+end
+
+local CELLS = 16
+-- The part of `list` to show now, as a grid; make(entry) returns { text, widget }.
+local function sheets(list, make)
+    local n = math.max(1, math.ceil(#list / CELLS))
+    sheet = math.min(sheet, n)
+    local cells = {}
+    for i = (sheet - 1) * CELLS + 1, math.min(sheet * CELLS, #list) do cells[#cells + 1] = make(list[i]) end
+    grid(cells)
+    if n == 1 then return end
+    local nav = ui.make(scr.tree, "HorizontalBox")
+    local a = smallButton("上一页", function() sheet = math.max(1, sheet - 1) end)
+    local b = smallButton("下一页", function() sheet = math.min(n, sheet + 1) end)
+    if a then ui.hadd(nav, a, { 0, 0, 10, 0 }) end
+    if b then ui.hadd(nav, b, { 0, 0, 16, 0 }) end
+    ui.hadd(nav, ui.text(scr.tree, sheet .. " / " .. n, 16, { color = C.grey }))
+    ui.vadd(scr.body, nav, { 0, 8, 0, 0 })
+end
+
+local function pageGive()
+    heading("给 " .. tostring(giveTo.name) .. " 东西")
+    local function done(ok, why, what) message = ok and ("已送出" .. what) or why end
+    local have = api.give.credits()
+    local h = ui.make(scr.tree, "HorizontalBox")
+    ui.hadd(h, ui.text(scr.tree, "信用币　" .. have, 18), { 0, 0, 12, 0 }, "left", "center", 1)
+    for _, n in ipairs({ 100, 500, have }) do
+        if n > 0 and n <= have then
+            local b = smallButton(n == have and "全部" or tostring(n), function()
+                local ok, why = api.give.giveCredits(giveTo.id, giveTo.name, n)
+                done(ok, why, " " .. n .. " 信用币")
+            end, { w = 110 })
+            if b then ui.hadd(h, b, { 8, 0, 0, 0 }) end
+        end
+    end
+    ui.vadd(scr.body, ui.sized(scr.tree, h, nil, ROW_H), { 0, 0, 0, 8 })
+    local items = api.give.items()
+    if #items == 0 then line("背包是空的。", C.grey) end
+    sheets(items, function(it)
+        return { short(it.name) .. (it.count > 1 and (" ×" .. it.count) or ""), smallButton("给 1 个", function()
+            local ok, why = api.give.give(giveTo.id, giveTo.name, it.path)
+            done(ok, why, "「" .. it.name .. "」")
+        end, { w = 110 }) }
+    end)
+end
+
+local FRIEND_STATE = { [0] = "", "　在玩", "　开着 VBMP" }
+local function pageInvite()
+    heading("邀请好友")
+    local list = api.inviteList()
+    if not list then
+        line("正在读取 Steam 好友…", C.grey)
+    elseif #list == 0 then
+        line("现在没有在线的 Steam 好友。", C.grey)
+    else
+        sheets(list, function(f)
+            local sent = api.invited(f.id)
+            return { short(f.name) .. (FRIEND_STATE[f.state] or ""),
+                smallButton(sent and "已邀请" or "邀请", function() if not sent then api.invite(f.id) end end, { w = 110 }) }
+        end)
+    end
+    line("好友会收到一条 Steam 邀请，点了就会启动游戏并加入。开着 VBMP 在主菜单的好友会直接看到弹窗。好友也要装 VBMP。", C.grey, 15, 12)
+end
+
+local function pageInvited()
+    heading("好友邀请")
+    line(invitedBy.name .. " 邀请你一起玩", C.lime, 24, 10)
+    line("加入后会进入对方正在玩的那一局，你自己的存档不会被改动。", C.grey, 16, 8)
+    local h = ui.make(scr.tree, "HorizontalBox")
+    local a = smallButton("加入", function() api.join(invitedBy.id); page = "team" end, { w = 200 })
+    local b = smallButton("以后再说", function() M.close() end, { w = 200 })
+    if a then ui.hadd(h, a, { 0, 0, 14, 0 }) end
+    if b then ui.hadd(h, b) end
+    ui.vadd(scr.body, h, { 0, 24, 0, 8 })
 end
 
 local function pageJoin()
@@ -180,7 +286,7 @@ local function pageJoin()
         if #fr.hosts == 0 then line("现在没有好友在开房。让好友先点「开房」，再点下面的「刷新」。", C.grey) end
         for i = 1, math.min(#fr.hosts, 6) do
             local f = fr.hosts[i]
-            row(ui.text(scr.tree, f.name, 20), { smallButton("加入", function()
+            row(ui.text(scr.tree, f.name .. (f.invited and "　邀请了你" or ""), 20), { smallButton("加入", function()
                 api.join(f.id)
                 page = "team"
             end) })
@@ -193,7 +299,10 @@ local function pageJoin()
     local a = smallButton("刷新", function() api.refreshFriends() end)
     local b = smallButton("自动加入", function() api.join(nil); page = "team" end)
     if a then ui.hadd(h, a, { 0, 0, 10, 0 }) end
-    if b then ui.hadd(h, b) end
+    if b then ui.hadd(h, b, { 0, 0, 10, 0 }) end
+    local on = api.invitesOn()
+    local c = smallButton(on and "好友开房提醒：开" or "好友开房提醒：关", function() api.setInvites(not on) end, { w = 260 })
+    if c then ui.hadd(h, c) end
     ui.vadd(scr.body, h, { 0, 14, 0, 8 })
     line("加入后会进入房主正在玩的那一局，并复制一份房主的武器和背包。你自己的存档不会被改动，局外收获在你回到主菜单时带回。", C.grey, 15)
 end
@@ -215,7 +324,9 @@ end
 local HELP = {
     { "倒地", "血量归零后还能撑一下，再挨一下就倒地：走得很慢，但还能开枪。" },
     { "救队友", "走到倒地的队友身边，按住 E（手柄 X）3 秒。全队倒地才算失败。" },
-    { "标记", "按鼠标中键，队友会看到你指的位置。" },
+    { "标记", "按一下鼠标中键（手柄：十字键下按两次），队友会看到你指的位置。" },
+    { "快捷短语", "按住鼠标中键（手柄：十字键下），移动鼠标或右摇杆选一句，松开发送。" },
+    { "给东西", "「队伍」里点队友旁边的「给东西」，背包里的模组和信用币都能给。" },
     { "快捷键", "Ctrl+Shift+H 开房　J 加入　L 离开　U 显示或隐藏联机信息" },
 }
 
@@ -253,10 +364,19 @@ local function signature(t)
         parts[#parts + 1] = t.mode .. tostring(t.failed)
         for _, m in ipairs(t.members) do parts[#parts + 1] = tostring(m.id) .. tostring(m.name) .. tostring(m.host) end
     end
-    if page == "join" then
+    if page == "give" then
+        parts[#parts + 1] = giveTo.id .. ":" .. sheet .. ":" .. api.give.credits()
+        for _, it in ipairs(api.give.items()) do parts[#parts + 1] = it.path .. it.count end
+    elseif page == "invite" then
+        parts[#parts + 1] = tostring(sheet)
+        for _, f in ipairs(api.inviteList() or { { id = 0, state = 9 } }) do
+            parts[#parts + 1] = f.id .. ":" .. f.state .. tostring(api.invited(f.id))
+        end
+    elseif page == "join" then
+        parts[#parts + 1] = tostring(api.invitesOn())
         local fr = api.friends()
         parts[#parts + 1] = tostring(fr.state) .. tostring(fr.error)
-        for _, f in ipairs(fr.hosts or {}) do parts[#parts + 1] = "h" .. f.id .. f.name end
+        for _, f in ipairs(fr.hosts or {}) do parts[#parts + 1] = "h" .. f.id .. f.name .. tostring(f.invited) end
         for _, f in ipairs(fr.playing or {}) do parts[#parts + 1] = "p" .. f.id end
     elseif page == "backups" then
         for _, b in ipairs(api.backups()) do parts[#parts + 1] = b.file end
@@ -273,9 +393,10 @@ local function build(t)
     scr.left:ClearChildren()
     scr.body:ClearChildren()
 
-    local function tab(id, label) leftButton((button(">> " .. label, function() page = id end)), page == id) end
+    local function tab(id, label) leftButton((button(">> " .. label, function() page, sheet = id, 1 end)), page == id) end
     if t then
         tab("team", "队伍")
+        if api.canInvite() then tab("invite", "邀请好友") end
         leftButton((sureButton("leave", ">> 离开联机", t.mode == "host" and ">> 确认关闭房间" or ">> 确认离开", function()
             api.leave()
             message = "已离开联机"
@@ -300,6 +421,9 @@ local function build(t)
     ui.vadd(scr.left, ui.text(scr.tree, versionText(), 14, { color = C.grey, wrap = 330 }), { 4, 26, 0, 0 }, "left")
 
     if page == "team" and t then pageTeam(t)
+    elseif page == "give" then pageGive()
+    elseif page == "invite" then pageInvite()
+    elseif page == "invited" then pageInvited()
     elseif page == "backups" then pageBackups()
     elseif page == "help" then pageHelp()
     else pageJoin() end
@@ -322,8 +446,13 @@ local function refresh()
     if t then
         t.text = t.detail or (#t.members > 1 and "联机中 · " .. #t.members .. " 人") or STATES[t.state] or t.state
     end
-    if page == "team" and not t then page = "join" end
-    if page == "join" and t then page = "team" end
+    if (page == "team" or page == "give" or page == "invite") and not t then page = "join" end
+    if (page == "join" or page == "invited") and t then page = "team" end
+    if page == "give" then                                        -- the teammate left
+        local here = false
+        for _, m in ipairs(t.members) do here = here or m.id == giveTo.id end
+        if not here then page = "team" end
+    end
     local sig = signature(t)
     if sig ~= scr.sig then
         scr.sig = sig
@@ -383,6 +512,14 @@ function M.close()
 end
 
 function M.isOpen() return scr ~= nil end
+
+-- A friend's invitation, over the main menu. False when it cannot be shown there now.
+function M.invited(friend)
+    if not scr and ui.className(ui.activeScreen()) ~= "WBP_LimaMainMenu_C" then return false end
+    invitedBy = friend
+    if scr then page, message, asking = "invited", "", nil else M.open("invited") end
+    return scr ~= nil
+end
 
 ---------------------------------------------------------------------------------------------
 -- loop

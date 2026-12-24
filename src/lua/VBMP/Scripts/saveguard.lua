@@ -56,7 +56,9 @@ end
 
 local SAVES = (os.getenv("LOCALAPPDATA") or ".") .. "\\VOIDBREAKER\\Saved\\SaveGames\\"
 local REAL_SLOT = "LimaSaveGame"
-local CLIENT_SLOT = "VBMP_client"
+-- Where a client's game saves meanwhile. Tests with a third and a fourth game on one PC give each
+-- its own (M.useInstance).
+M.clientSlot = "VBMP_client"
 -- { path, index of the SlotName parameter } (Engine.hpp in the dump)
 local HOOKS = {
     { "/Script/Engine.GameplayStatics:SaveGameToSlot", 2 },
@@ -81,6 +83,11 @@ function M.inMenu()
 end
 
 local PENDING = SAVES .. "VBMP_client_pending.txt"
+function M.useInstance(letter)
+    if letter ~= "C" and letter ~= "D" then return end
+    M.clientSlot = "VBMP_client_" .. letter
+    PENDING = SAVES .. "VBMP_client_pending_" .. letter .. ".txt"
+end
 
 local function copyFile(from, to)
     local src = io.open(from, "rb")
@@ -118,10 +125,10 @@ function M.new(log)
         if not G.active then return end
         local ok, name = pcall(function() return slotParam:get():ToString() end)
         if not ok or name ~= REAL_SLOT then return end
-        local okSet, err = pcall(function() slotParam:set(CLIENT_SLOT) end)
+        local okSet, err = pcall(function() slotParam:set(M.clientSlot) end)
         G.redirected = G.redirected + 1
         if G.redirected <= 5 or not okSet then
-            log("saveguard: " .. fn .. " " .. REAL_SLOT .. " -> " .. CLIENT_SLOT ..
+            log("saveguard: " .. fn .. " " .. REAL_SLOT .. " -> " .. M.clientSlot ..
                 (okSet and "" or (" FAILED: " .. tostring(err))))
         end
     end
@@ -162,7 +169,7 @@ function M.new(log)
 
     -- At the main menu after co-op: bring out-of-run gains from the client slot into the real save.
     function G.carryBack()
-        local client = backups.readFile(SAVES .. CLIENT_SLOT .. ".sav")
+        local client = backups.readFile(SAVES .. M.clientSlot .. ".sav")
         local real = backups.readFile(SAVES .. REAL_SLOT .. ".sav")
         os.remove(PENDING)
         if not client or not real then log("saveguard: carry-back skipped (a save is missing)"); return end
@@ -198,12 +205,12 @@ function M.new(log)
             -- start from the slot this game is playing (normally LimaSaveGame)
             local from = REAL_SLOT
             local g = gi()
-            if valid(g) then local cur = slotOf(g); if cur and cur ~= "" and cur ~= CLIENT_SLOT then from = cur end end
-            local copied = copyFile(SAVES .. from .. ".sav", SAVES .. CLIENT_SLOT .. ".sav")
-            log("saveguard: ON - saving to " .. CLIENT_SLOT .. ".sav (copy of " .. from .. ": " .. tostring(copied) .. ")")
+            if valid(g) then local cur = slotOf(g); if cur and cur ~= "" and cur ~= M.clientSlot then from = cur end end
+            local copied = copyFile(SAVES .. from .. ".sav", SAVES .. M.clientSlot .. ".sav")
+            log("saveguard: ON - saving to " .. M.clientSlot .. ".sav (copy of " .. from .. ": " .. tostring(copied) .. ")")
         end
         G.active, G.untilMenu = true, false
-        local ok = setSlot(CLIENT_SLOT)
+        local ok = setSlot(M.clientSlot)
         if not ok then log("saveguard: WARNING could not set GI.SlotName yet, retrying") end
     end
 
@@ -217,9 +224,9 @@ function M.new(log)
             -- 2026-11-05: after PickedUpCurrency, SaveGameData wrote the old Voidium 336,
             -- MasterSave wrote 344). ChaosFragments did not reach the file either way.
             local g = gi()
-            if valid(g) and slotOf(g) == CLIENT_SLOT and not M.inMenu() then
+            if valid(g) and slotOf(g) == M.clientSlot and not M.inMenu() then
                 local ok = pcall(function() g:MasterSave() end)
-                log("saveguard: final MasterSave to " .. CLIENT_SLOT .. " " .. tostring(ok))
+                log("saveguard: final MasterSave to " .. M.clientSlot .. " " .. tostring(ok))
             end
             G.untilMenu = true
             log("saveguard: session over, still protecting until the main menu")
@@ -250,7 +257,7 @@ function M.new(log)
                 return
             end
         end
-        setSlot(CLIENT_SLOT)
+        setSlot(M.clientSlot)
     end
 
     return G

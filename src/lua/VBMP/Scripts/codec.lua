@@ -9,7 +9,7 @@ local M = {}
 M.VERSION = 1
 M.T = {
     HELLO = 1,    -- client -> host   "<I4s1"   build id, player name
-    WELCOME = 2,  -- host -> client   "<s1"     host name
+    WELCOME = 2,  -- host -> client   "<s1i8"   host name, the client's id in this session (2-4)
     REJECT = 3,   -- host -> client   "<s1"     reason
     STATE = 4,    -- any              "<dfffffB" sender clock, x, y, z, yaw, pitch, flags
     LEVEL = 5,    -- any              "<s2"     persistent level name
@@ -25,7 +25,7 @@ M.T = {
     ENEMY_SPAWN = 12,   -- "<I4s2ffff"  net id, class path, x, y, z, yaw
     ENEMY_STATE = 13,   -- "<I4ffffff"  net id, x, y, z, yaw, hp, maxHp (20 Hz, unreliable)
     ENEMY_DESPAWN = 14, -- "<I4"        net id
-    ENEMY_DEATH = 15,   -- "<I4"        net id (host saw hp reach 0; client plays the death)
+    ENEMY_DEATH = 15,   -- "<I4B"       net id (host saw hp reach 0; client plays the death), 1 = it drops nothing
     -- client -> host
     ENEMY_HIT = 16,     -- "<I4fs1fffs1" net id, damage, damage type class path, direction x/y/z, bone
     -- host -> the one client an enemy shot is aimed at
@@ -69,6 +69,11 @@ M.T = {
     GAME_INFO = 39,     -- "<s1s1"      both ways after a join: Steam build id of the game, VBMP version
     REVIVING = 41,      -- "<i8B"       that player is being revived by the sender: percent done, 0 = stopped
     MARK = 42,          -- "<fffB"      the sender points at a place: x, y, z, kind (0 place, 1 enemy) (mark.lua)
+    ROSTER = 43,        -- "<s2"        host -> clients: everyone else, a line each: id, name, ping (session.lua)
+    SAY = 44,           -- "<B"         a quick phrase, its number (quick.lua)
+    GIVE = 45,          -- "<i8I4Bi4s2" to that player: transfer number, what (0 item, 1 credits), how many,
+                        --              the item's data asset (give.lua); the host forwards
+    GIVE_REPLY = 46,    -- "<i8I4B"     back to the giver: transfer number, 1 taken / 0 cannot be taken
     REJOIN = 40,        -- ""           host -> a client it dropped that still sends: say HELLO again
     ABILITY = 36,       -- "<s1fffffffff" a player's grenade / ability actor: kind, location, rotation, velocity (abilities.lua)
 }
@@ -78,7 +83,7 @@ for k, v in pairs(M.T) do M.NAMES[v] = k end
 local HDR = "<c2BBi8"
 local BODY = {
     [M.T.HELLO] = "<I4s1",
-    [M.T.WELCOME] = "<s1",
+    [M.T.WELCOME] = "<s1i8",
     [M.T.REJECT] = "<s1",
     [M.T.STATE] = "<dfffffB",
     [M.T.LEVEL] = "<s2",
@@ -91,7 +96,7 @@ local BODY = {
     [M.T.ENEMY_SPAWN] = "<I4s2ffff",
     [M.T.ENEMY_STATE] = "<I4ffffff",
     [M.T.ENEMY_DESPAWN] = "<I4",
-    [M.T.ENEMY_DEATH] = "<I4",
+    [M.T.ENEMY_DEATH] = "<I4B",
     [M.T.ENEMY_HIT] = "<I4fs1fffs1",
     [M.T.ENEMY_SHOT] = "<I4fffffB",
     [M.T.DST_BREAK] = "<s1fff",
@@ -119,6 +124,10 @@ local BODY = {
     [M.T.REJOIN] = "",
     [M.T.REVIVING] = "<i8B",
     [M.T.MARK] = "<fffB",
+    [M.T.ROSTER] = "<s2",
+    [M.T.SAY] = "<B",
+    [M.T.GIVE] = "<i8I4Bi4s2",
+    [M.T.GIVE_REPLY] = "<i8I4B",
 }
 
 -- s1 strings hold at most 255 bytes.

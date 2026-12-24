@@ -24,7 +24,7 @@ local TICK_FN = "/Game/ProjectLima/Blueprints/Modes/PC_LimaPlayerController.PC_L
 local NET_MS = 16
 local LOOPBACK_DELAY = 2.0
 
--- Slot of this game process ("A"/"B", see instance.lua); nil until claimed. With one game
+-- Slot of this game process ("A" to "D", see instance.lua); nil until claimed. With one game
 -- running it is "A", which also serves the legacy VBMP_cmd.txt / VBMP_status.txt used by the
 -- VBTools panel.
 local slot = nil
@@ -63,6 +63,23 @@ local function readIni()
     end
     f:close()
     return cfg
+end
+
+local function setIni(key, value)
+    local lines, done = {}, false
+    local f = io.open(INI_FILE, "r")
+    if f then
+        for line in f:lines() do
+            if line:match("^%s*([%w_]+)%s*=") == key then line, done = key .. "=" .. value, true end
+            lines[#lines + 1] = line
+        end
+        f:close()
+    end
+    if not done then lines[#lines + 1] = key .. "=" .. value end
+    f = io.open(INI_FILE, "w")
+    if not f then return end
+    f:write(table.concat(lines, "\n"), "\n")
+    f:close()
 end
 
 ---------------------------------------------------------------------------------------------
@@ -174,7 +191,12 @@ local storysync = require("storysync").new(log)
 local coopfixes = require("coopfixes").new(log)
 local regionsync = require("regionsync").new(log, hud, aggroLib.localPlayer)
 local traversal = require("traversal").new(log)
-local mark = require("mark").new(log)
+-- Marks and phrases: middle mouse button, d-pad down (quick.lua).
+local quickLib = require("quick")
+local quick = quickLib.new(log)
+hud.setWheel(quickLib.PHRASES, quick.wheel)
+-- Items and credits between players (give.lua).
+local give = require("give").new(log, hud, { localPlayer = aggroLib.localPlayer })
 local mission = require("mission").new(log, { localPlayer = aggroLib.localPlayer })
 -- Teammates' arms, gun and bullets. On the host the aggro stand-in is the avatar and is moved
 -- every frame here instead of by aggro.lua.
@@ -231,6 +253,16 @@ end
 local function steamAppIdArg()
     local id = math.tointeger(tonumber(readIni().steam_appid or ""))
     return id and (" -AppId " .. id) or ""
+end
+
+-- The other roles of the script: list, watch, invite.
+local function runHelper(role, extra)
+    local script = helperScript()
+    if not script then return false end
+    os.execute(string.format(
+        'start "VBMP Steam %s" /min powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%s" -Role %s -Dir "%s"%s%s',
+        role, script, role, (SAVED:gsub("\\$", "")), extra or "", steamAppIdArg()))
+    return true
 end
 
 local function startSteamHelper(role, dir, hostId)
@@ -320,16 +352,21 @@ local STEAM_HOSTS = SAVED .. "VBMP_steam_hosts.txt"
 local friendList = { state = "idle", hosts = {}, playing = {} }
 
 local function refreshFriends()
-    local script = helperScript()
-    if not script then friendList = { state = "error", error = "找不到 steam\\vbmp-steam.ps1", hosts = {}, playing = {} }; return end
     os.remove(STEAM_HOSTS)
-    os.execute(string.format(
-        'start "VBMP Steam list" /min powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%s" -Role list -Dir "%s"%s',
-        script, (SAVED:gsub("\\$", "")), steamAppIdArg()))
+    if not runHelper("list") then friendList = { state = "error", error = "找不到 steam\\vbmp-steam.ps1", hosts = {}, playing = {} }; return end
     friendList = { state = "loading", at = os.time(), hosts = {}, playing = {} }
 end
 
+-- Friends who host and invitations, while we are in the main menu (invites.lua).
+local invitesLib = require("invites")
+local invites = invitesLib.new(log, {
+    saved = SAVED, run = runHelper,
+    enabled = function() return readIni().invites ~= "0" and readIni().transport ~= "bridge" end,
+    idle = function() return session == nil and (slot == nil or slot == "A") and require("saveguard").inMenu() end,
+})
+
 local function friendsNow()
+    if invites.hosts then return { state = "ok", hosts = invites.hosts, playing = invites.playing } end
     if friendList.state == "loading" then
         local f = io.open(STEAM_HOSTS, "r")
         if f then
@@ -383,6 +420,7 @@ local function stopSession()
     end
     stopSteamHelper()              -- after our BYE is in the link file
     session = nil
+    pcall(quick.clear)
     puppets.clear()
 end
 
@@ -399,6 +437,7 @@ local function backupSave(mode) backups.make(mode, log) end
 -- steamHost: SteamID64 of the friend to join (main-menu list); nil = VBMP.ini host= or search.
 local function startSession(mode, hostId, via, steamHost)
     stopSession()
+    invites.stop()
     -- Backups and the client's save protection start only once the join really happened
     -- (onConnected / onPeerJoined below; user request 2026-11-13: a failed join used to back up
     -- and switch the save slot every time). The client is in the main menu or its own world
@@ -413,7 +452,7 @@ local function startSession(mode, hostId, via, steamHost)
         if mode == "client" then hostId = tr.peerId end
     elseif via == "bridge" or via == "steam" then
         -- A second game process on the same PC (bridge test) keeps its link files apart.
-        local dir = (slot == "B") and (SAVED .. "VBMP_B\\") or SAVED
+        local dir = (slot and slot ~= "A") and (SAVED .. "VBMP_" .. slot .. "\\") or SAVED
         tr = transport.localfile(log, mode == "host" and "A" or "B", dir)
         if mode == "client" then hostId = tr.peerId end
         log(via .. " transport: " .. mode .. " via link files in " .. dir)
@@ -423,7 +462,7 @@ local function startSession(mode, hostId, via, steamHost)
     local ok, err = tr.init()
     if ok and via == "steam" then
         local cfgHost = readIni().host
-        ok, err = startSteamHelper(mode, (slot == "B") and (SAVED .. "VBMP_B\\") or SAVED,
+        ok, err = startSteamHelper(mode, (slot and slot ~= "A") and (SAVED .. "VBMP_" .. slot .. "\\") or SAVED,
             steamHost or (cfgHost and math.tointeger(tonumber(cfgHost))) or nil)
     end
     if not ok then
@@ -455,6 +494,7 @@ local function startSession(mode, hostId, via, steamHost)
         peerlogs = (mode ~= "loopback") and peerlogs or nil,
         bossbar = (mode ~= "loopback") and bossbar or nil,
         abilities = (mode ~= "loopback") and abilities or nil,
+        give = (mode ~= "loopback") and give or nil,
         hostId = hostId or (cfg.host and math.tointeger(tonumber(cfg.host))) or nil,
         name = cfg.name,
         -- Steam: finding the host's presence and NAT traversal take longer than a file link
@@ -471,6 +511,7 @@ local function startSession(mode, hostId, via, steamHost)
             if mode == "host" and not backedUp then backedUp = true; pcall(backupSave, mode) end
         end,
     })
+    session.via = via
     session.start(monoTime() or 0)
     if mode ~= "loopback" then pcall(coopfixes.setActive, true) end
 end
@@ -487,7 +528,9 @@ local function command(cmd)
     elseif cmd == "lanjoin" then startSession("client", nil, "localfile")
     elseif cmd == "leave" then stopSession()
     elseif cmd == "hud" then hud.toggle()
-    elseif cmd == "mark" then mark.press()
+    elseif cmd == "mark" then quick.press()
+    elseif cmd:match("^say%d$") then quick.speak(tonumber(cmd:sub(4)))
+    elseif cmd:match("^wheel%d$") then quick.show(tonumber(cmd:sub(6)))
     elseif cmd == "revivehold" then downed.forceHold = not downed.forceHold; log("revivehold " .. tostring(downed.forceHold))
     else log("unknown command " .. cmd) end
 end
@@ -510,6 +553,7 @@ local function pressContinue()
     log("menu: Continue pressed, hosting when loaded")
 end
 
+local menu = require("menu")
 local menuApi
 menuApi = {
     log = log,
@@ -538,6 +582,17 @@ menuApi = {
         local via = (readIni().transport == "bridge") and "bridge" or "steam"
         startSession("client", nil, via, steamId)
     end,
+    -- Inviting works over Steam only, and only the host has a room.
+    canInvite = function() return session ~= nil and session.mode == "host" and session.via == "steam" end,
+    inviteList = invites.friends,
+    invited = invites.invited,
+    invite = invites.invite,
+    invitesOn = function() return readIni().invites ~= "0" end,
+    setInvites = function(on)
+        setIni("invites", on and "1" or "0")
+        if not on then invites.stop() end
+    end,
+    give = give,
     friends = friendsNow,
     refreshFriends = refreshFriends,
     backups = function() return backups.list() end,
@@ -576,7 +631,26 @@ menuApi = {
         return nil
     end,
 }
-require("menu").start(menuApi)
+menu.start(menuApi)
+
+-- A friend's room is new, or a friend invited us; and the game started from a Steam invitation.
+local function onFriendHosts(friend, invited)
+    if invited and menu.invited(friend) then return end
+    hud.notify(friend.name .. (invited and " 邀请你一起玩" or " 开房了") .. "，点「联机 → 加入好友」就能加入", nil, 10)
+end
+local joinAtStart = invitesLib.fromCommandLine()
+if joinAtStart then log("started from a Steam invitation") end
+local function invitesStep()
+    invites.tick(1, onFriendHosts)
+    if not joinAtStart or not saveguardLib.inMenu() then return end
+    local ui = require("gameui")
+    if ui.className(ui.activeScreen()) ~= "WBP_LimaMainMenu_C" then return end      -- still starting
+    local id = joinAtStart
+    joinAtStart = nil
+    if session then return end
+    menuApi.join(id)
+    menu.open("team")
+end
 
 -- Test commands (VBMP_cmd.txt) that take the same paths as the panel's buttons.
 local function menuCommand(cmd)
@@ -660,8 +734,13 @@ local function netStep()
         end
         if valid(player) then puppets.spawnPending({ now = now, world = player:GetWorld() }) end
         pcall(puppets.animateAll, now)
-        pcall(mark.tick, dt, pc, player, function(x, y, z, kind) session.broadcast("MARK", true, x, y, z, kind) end,
-            function(x, y, z, kind) hud.addMark("me", x, y, z, kind) end)
+        pcall(quick.tick, dt, pc, player, {
+            mark = function(x, y, z, kind)
+                session.broadcast("MARK", true, x, y, z, kind)
+                hud.addMark("me", x, y, z, kind)
+            end,
+            say = function(n) session.broadcast("SAY", true, n); hud.say("me", n) end,
+        })
         if session.mode ~= "loopback" and avatars.role then
             local ok, err = pcall(avatars.tick, dt, { world = valid(player) and player:GetWorld() or nil, puppets = puppets },
                 function(path) session.broadcast("PLAYER_GEAR", true, path) end,
@@ -689,7 +768,7 @@ local function renderStep()
     if not now or not valid(player) then return end
     local cameraYaw = nil
     if valid(pc) then
-        mark.frame(pc)
+        quick.frame(pc, now)
         pcall(function() cameraYaw = pc.PlayerCameraManager:GetCameraRotation().Yaw end)
     end
     local level = nil
@@ -746,6 +825,7 @@ end)
 -- Auto update: check once, 5 s after the mod loads; read the result every second.
 ExecuteInGameThreadWithDelay(5000, function() guarded("update", startUpdateCheck) end)
 LoopInGameThreadWithDelay(1000, function() guarded("update", pollUpdate) end)
+LoopInGameThreadWithDelay(1000, function() guarded("invites", invitesStep) end)
 -- Traversal terrain swaps must also run while the client is loading the host's world.
 LoopInGameThreadWithDelay(500, function() guarded("traversal", function() traversal.tick(0.5) end) end)
 
@@ -753,7 +833,7 @@ LoopInGameThreadWithDelay(500, function() guarded("traversal", function() traver
 -- sitting in the main menu must already be addressable (self-test 2026-11-04).
 LoopInGameThreadWithDelay(2000, function()
     local ok, s = pcall(instance.claim)
-    if ok and s and s ~= slot then slot = s; log("this game process is instance " .. s) end
+    if ok and s and s ~= slot then slot = s; saveguardLib.useInstance(s); log("this game process is instance " .. s) end
 end)
 
 local hookLoop
@@ -778,7 +858,7 @@ local function selfTest()
     local T = codec.T
     local cases = {
         { T.HELLO, 1, "测试 Player" },
-        { T.WELCOME, "Host" },
+        { T.WELCOME, "Host", 3 },
         { T.REJECT, "why" },
         { T.STATE, 12.5, 100.25, -37754.5, 3645.75, 179.5, -10.25, 3 },
         { T.LEVEL, "LV_P_MainLevel_B05" },
@@ -791,7 +871,7 @@ local function selfTest()
         { T.ENEMY_SPAWN, 7, "/Game/ProjectLima/Blueprints/Characters/Enemies/CH_AI_Grunt.CH_AI_Grunt_C", 1.5, -2.5, 300.25, 90 },
         { T.ENEMY_STATE, 7, 1.5, -2.5, 300.25, -45.5, 35.5, 70 },
         { T.ENEMY_DESPAWN, 7 },
-        { T.ENEMY_DEATH, 7 },
+        { T.ENEMY_DEATH, 7, 0 },
         { T.ENEMY_HIT, 7, 12.5, "/Game/ProjectLima/Blueprints/Damage/DamageType_Normal.DamageType_Normal_C", 0.5, -0.25, 0, "head" },
         { T.ENEMY_SHOT, 7, 100.5, -2.25, 300, 1.5, -3.25, 0 },
         { T.WORLD_SAVE, 3, 200588, 30000, "GVAS\0\1\2" },
@@ -814,6 +894,10 @@ local function selfTest()
         { T.RESYNC, "LV_P_MainLevel_B04" },
         { T.ENEMY_ANIM, 7, 1, 1.25, 0.5, "/Game/ProjectLima/Anim/AM_Mutt_Attack_Primary_Start.AM_Mutt_Attack_Primary_Start", "None" },
         { T.GAME_INFO, "26948067", "0.14.0" },
+        { T.ROSTER, "3\t45\tPlayer" },
+        { T.SAY, 2 },
+        { T.GIVE, 3, 7, 0, 1, "/Game/X/DA_W_Orb-E.DA_W_Orb-E" },
+        { T.GIVE_REPLY, 2, 7, 1 },
         { T.REJOIN },
         { T.REVIVING, 76561197960265730, 45 },
         { T.MARK, -920.5, -199300.25, 5870.5, 1 },

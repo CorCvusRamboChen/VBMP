@@ -1,5 +1,5 @@
--- Which game process is this? Lets two game instances run side by side on one PC (dual-instance
--- testing, docs/networking.md): each process claims slot "A" or "B" in Saved\VBMP_slots.txt.
+-- Which game process is this? Lets up to four game instances run side by side on one PC (tests,
+-- docs/networking.md): each process claims a slot, "A" to "D", in Saved\VBMP_slots.txt.
 -- The process key is the GI_LimaGameInstance_C object address: identical for every mod inside
 -- one process, different between processes. VBDev reads the same file to find its slot.
 -- Line format: <key>=<slot>@<os.time() of the last heartbeat>
@@ -9,6 +9,7 @@ local M = {}
 local SAVED = (os.getenv("LOCALAPPDATA") or ".") .. "\\VOIDBREAKER\\Saved\\"
 M.FILE = SAVED .. "VBMP_slots.txt"
 local STALE = 10
+local own = nil            -- the letter this process has claimed
 
 local function readAll()
     local t = {}
@@ -19,7 +20,7 @@ local function readAll()
         if k then t[k] = { slot = s, at = tonumber(ts) } end
     end
     f:close()
-    return t
+    return t, next(t) == nil
 end
 
 local function writeAll(t)
@@ -36,11 +37,16 @@ function M.key()
     return string.format("%X", gi:GetAddress())
 end
 
--- Claim (or refresh) this process's slot; returns "A" or "B" (nil if no key yet).
+-- Claim (or refresh) this process's slot; returns its letter (nil if no key yet).
 function M.claim()
     local key = M.key()
     if not key then return nil end
-    local t, now = readAll(), os.time()
+    -- There but empty: another process is just writing it. Reading that as "nobody is here" gave a
+    -- process a second letter in the middle of the four-player test (2026-12-24): the host became
+    -- "C" and the test commands went to the wrong games. A letter once claimed is kept.
+    local t, busy = readAll()
+    if busy then return own end
+    local now = os.time()
     for k, v in pairs(t) do
         if k ~= key and now - v.at > STALE then t[k] = nil end
     end
@@ -48,10 +54,12 @@ function M.claim()
     if not mine then
         local used = {}
         for _, v in pairs(t) do used[v.slot] = true end
-        mine = { slot = used.A and "B" or "A" }
+        local free = own and not used[own] and own or "D"
+        if free ~= own then for _, l in ipairs({ "C", "B", "A" }) do if not used[l] then free = l end end end
+        mine = { slot = free }
         t[key] = mine
     end
-    mine.at = now
+    mine.at, own = now, mine.slot
     writeAll(t)
     return mine.slot
 end

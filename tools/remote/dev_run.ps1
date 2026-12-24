@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $saved = Join-Path $env:LOCALAPPDATA 'VOIDBREAKER\Saved'
 $in = (New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding($false)))).ReadToEnd()
 $jobs = @()
-foreach ($m in [regex]::Matches($in, '(?ms)^=== ([AB])\r?\n(.*?)(?=^=== [AB]\r?$|\z)')) {
+foreach ($m in [regex]::Matches($in, '(?ms)^=== ([A-D])\r?\n(.*?)(?=^=== [A-D]\r?$|\z)')) {
     $slot = $m.Groups[1].Value
     $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
     $cmd = "$saved\VBDev_cmd_$slot.lua"

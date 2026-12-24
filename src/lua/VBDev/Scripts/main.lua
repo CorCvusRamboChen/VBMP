@@ -102,7 +102,7 @@ local function run(code, outFile)
     end
 end
 
--- Dual-instance testing: this process's slot ("A"/"B") as claimed by VBMP in VBMP_slots.txt
+-- Dual-instance testing: this process's slot ("A" to "D") as claimed by VBMP in VBMP_slots.txt
 -- (key = GI_LimaGameInstance_C address, see src/lua/VBMP/Scripts/instance.lua).
 local slot = nil
 -- Game-thread loops only (LoopAsync raced with game-thread hooks in other states' mods and
@@ -137,6 +137,25 @@ LoopInGameThreadWithDelay(300, function()
     -- Legacy single-instance files belong to slot A (or to whoever runs before slots exist).
     if slot == nil or slot == "A" then serve(CMD_FILE, OUT_FILE) end
     if slot then serve(SAVED .. "VBDev_cmd_" .. slot .. ".lua", SAVED .. "VBDev_out_" .. slot .. ".txt") end
+end)
+
+-- A test game started with -nullrhi draws nothing, and the main menu's animations stand still: the
+-- menu never opens and Continue never loads. Do what the game does when they are over (2026-12-24).
+local continueAt, hooked = nil, false
+local CONTINUE = ":BndEvt__WBP_PlayMenu_BTN_Continue_K2Node_ComponentBoundEvent_4_CommonButtonBaseClicked__DelegateSignature"
+local function headlessStep()
+    local menu = FindFirstOf("WBP_LimaMainMenu_C")
+    if type(menu) ~= "userdata" or not menu:IsValid() or not menu:IsActivated() then return end
+    local play = FindFirstOf("WBP_PlayMenu_C")
+    if type(play) ~= "userdata" or not play:IsValid() or not play:IsActivated() then menu:OpenMenu(); return end
+    if not hooked then hooked = pcall(RegisterHook, play:GetClass():GetFullName():match("%s(.+)$") .. CONTINUE, function() continueAt = os.clock() end) end
+    if continueAt and os.clock() - continueAt > 1 then continueAt = nil; play:AnimationFinished() end
+end
+ExecuteInGameThreadWithDelay(3000, function()
+    local cmd = StaticFindObject("/Script/Engine.Default__KismetSystemLibrary"):GetCommandLine()
+    if (type(cmd) == "string" and cmd or cmd:ToString()):find("nullrhi", 1, true) then
+        LoopInGameThreadWithDelay(1000, function() pcall(headlessStep) end)
+    end
 end)
 
 print("[VBDev] remote console ready\n")

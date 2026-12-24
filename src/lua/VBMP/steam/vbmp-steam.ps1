@@ -4,7 +4,8 @@
 # UE4SS 的 Lua 以后变成 0（2026-11-05 实测，docs/networking.md）。这里直接加载游戏自带的
 # steam_api64.dll（Steamworks SDK 1.61），在同一个 Steam 账号、同一个 appid 下用真正的
 # 64 位 SteamID 收发 P2P 包。和游戏之间用已经测通的通道文件交换（帧 = 2 字节小端长度 + 内容）：
-#   房主写 VBMP_link_A2B.bin、读 VBMP_link_B2A.bin；客户端相反。
+#   房主：每个队友一对文件，VBMP_link_A2B.bin / B2A.bin（第 2 个玩家）、A2C / C2A、A2D / D2A；
+#   客户端在自己的电脑上总是用 B2A（写）和 A2B（读）。最多 4 人（0.16.0；以前只接一个队友）。
 #
 # Steam 接口（全部核对过 steam_api64.dll 的导出表和 Steamworks.NET 的签名）：
 #   SteamInternal_SteamAPI_Init(versions, errmsg[1024]) / SteamAPI_ManualDispatch_*
@@ -19,10 +20,16 @@
 # 房主只接受好友（EFriendRelationship 3）的会话请求。事件走可靠通道（和 TCP 桥接一样有序可靠），位置类消息走不可靠通道（Loose）。
 #
 #   -Role probe   诊断：打印自己的 SteamID、好友数，给自己发一个包
+#   -Role list    把正在开房的好友写进 VBMP_steam_hosts.txt（联机屏幕的"加入好友"）
+#   -Role watch -Token <t>   主菜单里一直看好友：谁开房了、谁邀请了我，写进 VBMP_steam_watch.txt；
+#                 VBMP_steam_watch_session.txt 的内容不再是 "watch <t>" 时退出
+#   -Role invite -HostId <好友>   用游戏自己的 appid 发一条 Steam 邀请（好友列表里的"邀请加入游戏"）；
+#                 对方接受时 Steam 会带着 "vbmp_join=<我的 SteamID>" 启动游戏
+#   -Role selftest   不碰 Steam：用假的收发函数检查多人的分发（tools/ci）
 #   -Role host / client -Token <t>   正常运行；Saved\VBMP_steam_session.txt 的内容不再是 "<Role> <t>"
 #                                    或者游戏进程退出时，自动退出
 param(
-    [ValidateSet('host', 'client', 'probe', 'list')][string]$Role = 'probe',
+    [ValidateSet('host', 'client', 'probe', 'list', 'watch', 'invite', 'selftest')][string]$Role = 'probe',
     [string]$Token = '',
     [string]$Dir = (Join-Path $env:LOCALAPPDATA 'VOIDBREAKER\Saved'),
     [string]$HostId = '',
@@ -36,7 +43,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-if (-not $Dll) {
+if (-not $Dll -and $Role -ne 'selftest') {
     # <game>\VOIDBREAKER\Binaries\Win64\ue4ss\Mods\VBMP\steam\ -> <game>\Engine\Binaries\ThirdParty\Steamworks\
     $d = $PSScriptRoot
     for ($i = 0; $i -lt 9 -and $d; $i++) {
@@ -45,7 +52,7 @@ if (-not $Dll) {
         $d = Split-Path $d
     }
 }
-if (-not $Dll -or -not (Test-Path $Dll)) { throw "steam_api64.dll not found (game folder)" }
+if ($Role -ne 'selftest' -and (-not $Dll -or -not (Test-Path $Dll))) { throw "steam_api64.dll not found (game folder)" }
 
 $code = @'
 using System;
@@ -82,6 +89,8 @@ public static class VbmpSteam
     [DllImport(D, CallingConvention = CallingConvention.Cdecl)] static extern IntPtr SteamAPI_ISteamFriends_GetFriendRichPresence(IntPtr self, ulong id, byte[] key);
     [DllImport(D, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] static extern bool SteamAPI_ISteamFriends_SetRichPresence(IntPtr self, byte[] key, byte[] value);
     [DllImport(D, CallingConvention = CallingConvention.Cdecl)] static extern void SteamAPI_ISteamFriends_ClearRichPresence(IntPtr self);
+    [DllImport(D, CallingConvention = CallingConvention.Cdecl)] static extern int SteamAPI_ISteamFriends_GetFriendPersonaState(IntPtr self, ulong id);
+    [DllImport(D, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] static extern bool SteamAPI_ISteamFriends_InviteUserToGame(IntPtr self, ulong id, byte[] connect);
     [DllImport(D, CallingConvention = CallingConvention.Cdecl)] static extern void SteamAPI_ISteamFriends_RequestFriendRichPresence(IntPtr self, ulong id);
     [DllImport(D, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] static extern bool SteamAPI_ISteamFriends_GetFriendGamePlayed(IntPtr self, ulong id, byte[] info24);
 
@@ -102,10 +111,35 @@ public static class VbmpSteam
     static int pipe;
     static ulong me;
     static string myName = "";
-    static string dir, statusPath, sessionPath, outPath, inPath, role, token;
-    static readonly List<string> status = new List<string>();
-    static readonly Dictionary<ulong, string> peers = new Dictionary<ulong, string>();
-    static long framesOut, framesIn, bytesOut, bytesIn;
+    static string dir, statusPath, sessionPath, role, token;
+    static long framesOut, framesIn, bytesOut, bytesIn, looseOut;
+
+    // One other player: the Steam user, and the pair of link files the game uses for them. The
+    // host has three (0.16.0), a client one, the host's.
+    class Slot
+    {
+        public char Letter; public string OutPath, InPath;
+        public ulong Peer, Last;                 // Last: who had it before, they get it back
+        public string Name = "";
+        public DateTime Heard, Freed = DateTime.MinValue;
+        public bool Heard1;                      // anything came from this peer yet
+        public long OutOffset; public List<byte> Pending = new List<byte>();
+        public byte[] In = new byte[1 << 16]; public int InLen;
+        public bool LooseOk = true;              // see Loose()
+        public DateTime LastPong = DateTime.MinValue, KeyUntil = DateTime.MinValue, NextKey = DateTime.MinValue;
+        public long Frames, FramesAtPong;
+    }
+    static readonly List<Slot> slots = new List<Slot>();
+
+    // Steam behind three functions, so the selftest can stand in for it.
+    static Func<ulong, byte[], int, bool> send = delegate (ulong to, byte[] pkt, int type) { return SteamAPI_ISteamNetworking_SendP2PPacket(net, to, pkt, (uint)pkt.Length, type, 0); };
+    static Func<ulong, bool> isFriend = delegate (ulong id) { return SteamAPI_ISteamFriends_GetFriendRelationship(friends, id) == REL_FRIEND; };
+    static Func<ulong, string> nameOf = delegate (ulong id) { return S(SteamAPI_ISteamFriends_GetFriendPersonaName(friends, id)); };
+
+    static Slot SlotOf(ulong id) { foreach (var s in slots) if (s.Peer == id && id != 0) return s; return null; }
+    static int Connected() { int n = 0; foreach (var s in slots) if (s.Peer != 0) n++; return n; }
+    static string Names() { var l = new List<string>(); foreach (var s in slots) if (s.Peer != 0) l.Add(s.Name); return string.Join("、", l); }
+    static bool AnyHeard() { foreach (var s in slots) if (s.Peer != 0 && s.Heard1) return true; return false; }
 
     static byte[] Z(string s) { return Encoding.UTF8.GetBytes(s + "\0"); }
     static string S(IntPtr p)
@@ -121,7 +155,7 @@ public static class VbmpSteam
         Console.WriteLine(line);
         if (logPath != null) try { File.AppendAllText(logPath, line + "\r\n", new UTF8Encoding(false)); } catch { }
     }
-    static string Name(ulong id) { return S(SteamAPI_ISteamFriends_GetFriendPersonaName(friends, id)); }
+    static string Name(ulong id) { return nameOf(id); }
 
     static void WriteStatus(string state, string detail)
     {
@@ -130,7 +164,7 @@ public static class VbmpSteam
         sb.Append("state=").Append(state).Append('\n');
         sb.Append("detail=").Append(detail).Append('\n');
         sb.Append("me=").Append(myName).Append('\n');
-        foreach (var kv in peers) sb.Append("peer=").Append(kv.Value).Append('\n');
+        foreach (var s in slots) if (s.Peer != 0) sb.Append("peer=").Append(s.Name).Append('\n');
         sb.Append(string.Format("traffic=out {0} / {1} KB, in {2} / {3} KB\n", framesOut, bytesOut / 1024, framesIn, bytesIn / 1024));
         try { File.WriteAllText(statusPath, sb.ToString(), new UTF8Encoding(false)); } catch { }
     }
@@ -162,11 +196,10 @@ public static class VbmpSteam
     static readonly HashSet<ulong> knocked = new HashSet<ulong>();
     static readonly byte[] KNOCK = new byte[] { 0xFF };   // 1 byte: never a valid frame (2-byte length + payload)
     static readonly byte[] BYE = KNOCK;   // client -> host: "I am leaving". 0xFF, because hosts before 0.9.1 ignore it (0xFE would land in their data stream)
-    // Host: when each peer was last heard. A peer silent for PEER_TIMEOUT is forgotten, so the
+    // Slot.Heard, host: when that peer was last heard. A peer silent for PEER_TIMEOUT is forgotten, so the
     // same friend (or another) can join again. Before 0.9.1 a peer was never removed: after
     // leaving once, the friend could not rejoin until the host stopped hosting (2026-11-13: the
     // client sent 58 packets, got 0; the host had stopped knocking because its list was full).
-    static readonly Dictionary<ulong, DateTime> heard = new Dictionary<ulong, DateTime>();
     // 60 s, longer than the game's own 45 s: a client loading the host world can stall for
     // seconds (2026-11-13: two loads back to back), and a leaving client says so with BYE.
     const double PEER_TIMEOUT = 60;
@@ -215,11 +248,12 @@ public static class VbmpSteam
         bool ask = DateTime.Now > nextPresenceAsk;
         if (ask) nextPresenceAsk = DateTime.Now.AddSeconds(10);
         bool blind = DateTime.Now > nextBlindKnock;
-        if (blind) nextBlindKnock = DateTime.Now.AddSeconds(10);
+        if (blind) nextBlindKnock = DateTime.Now.AddSeconds(Connected() == 0 ? 10 : 30);
         var info = new byte[24];
         for (int i = 0; i < n; i++)
         {
             ulong f = SteamAPI_ISteamFriends_GetFriendByIndex(friends, i, FRIEND_IMMEDIATE);
+            if (SlotOf(f) != null) continue;
             if (ask) SteamAPI_ISteamFriends_RequestFriendRichPresence(friends, f);
             string rp = S(SteamAPI_ISteamFriends_GetFriendRichPresence(friends, f, Z("vbmp")));
             if (rp == "client")
@@ -249,28 +283,24 @@ public static class VbmpSteam
     // frames do, everything is sent reliable again for the rest of the session.
     const int UNRELIABLE_MAX = 1200, KIND_STATE = 4, KIND_PING = 6, KIND_PONG = 7, KIND_ENEMY_STATE = 13, KIND_PLAYER_FIRE = 32;
     const double PONG_WAIT = 20;
-    static bool looseOk = true;
-    static DateTime lastPong = DateTime.MinValue, keyUntil = DateTime.MinValue, nextKey = DateTime.MinValue;
-    static long framesAtPong, looseOut;
     static bool Loose(int kind) { return kind == KIND_STATE || kind == KIND_ENEMY_STATE || kind == KIND_PING || kind == KIND_PONG || kind == KIND_PLAYER_FIRE; }
     // byte 4 of a frame's payload: "VB", version, kind (codec.lua)
     static int Kind(byte[] b, int frame, int n) { return n >= 4 ? b[frame + 5] : 0; }
 
-    static void SendAll(MemoryStream ms, bool loose)
+    static void SendAll(Slot s, MemoryStream ms, bool loose)
     {
         if (ms.Length == 0) return;
         byte[] pkt = ms.ToArray();
-        foreach (var p in peers.Keys)
-            if (!SteamAPI_ISteamNetworking_SendP2PPacket(net, p, pkt, (uint)pkt.Length, loose ? SEND_UNRELIABLE_NODELAY : SEND_RELIABLE, 0) && !loose) Log("发送失败");
+        if (!send(s.Peer, pkt, loose ? SEND_UNRELIABLE_NODELAY : SEND_RELIABLE) && !loose) Log("发给 " + s.Name + " 失败");
         bytesOut += pkt.Length;
         ms.SetLength(0);
     }
 
-    // Sends every whole frame in arr; returns the bytes used.
-    static int SendFrames(byte[] arr)
+    // Sends every whole frame in arr to the slot's player; returns the bytes used.
+    static int SendFrames(Slot s, byte[] arr)
     {
         DateTime now = DateTime.Now;
-        if (now > nextKey) { keyUntil = now.AddMilliseconds(60); nextKey = now.AddSeconds(1); }
+        if (now > s.NextKey) { s.KeyUntil = now.AddMilliseconds(60); s.NextKey = now.AddSeconds(1); }
         var rel = new MemoryStream(); var unr = new MemoryStream();
         int pos = 0;
         while (arr.Length - pos >= 2)
@@ -278,31 +308,149 @@ public static class VbmpSteam
             int n = arr[pos] | (arr[pos + 1] << 8);
             if (arr.Length - pos < 2 + n) break;
             int kind = Kind(arr, pos, n);
-            bool loose = looseOk && Loose(kind) && 2 + n <= UNRELIABLE_MAX && (now > keyUntil || kind == KIND_PING || kind == KIND_PONG);
+            bool loose = s.LooseOk && Loose(kind) && 2 + n <= UNRELIABLE_MAX && (now > s.KeyUntil || kind == KIND_PING || kind == KIND_PONG);
             var ms = loose ? unr : rel;
-            if (ms.Length > 0 && ms.Length + 2 + n > (loose ? UNRELIABLE_MAX : MAX_PACKET)) SendAll(ms, loose);
+            if (ms.Length > 0 && ms.Length + 2 + n > (loose ? UNRELIABLE_MAX : MAX_PACKET)) SendAll(s, ms, loose);
             ms.Write(arr, pos, 2 + n);
             pos += 2 + n; framesOut++; if (loose) looseOut++;
         }
-        SendAll(rel, false); SendAll(unr, true);
+        SendAll(s, rel, false); SendAll(s, unr, true);
         return pos;
     }
 
-    static void WatchPongs(byte[] b, int len)
+    static void WatchPongs(Slot s, byte[] b, int len)
     {
         for (int pos = 0; len - pos >= 2; )
         {
             int n = b[pos] | (b[pos + 1] << 8);
             if (len - pos < 2 + n) break;
-            if (Kind(b, pos, n) == KIND_PONG) { lastPong = DateTime.Now; framesAtPong = framesIn; }
+            if (Kind(b, pos, n) == KIND_PONG) { s.LastPong = DateTime.Now; s.FramesAtPong = s.Frames; }
             pos += 2 + n;
         }
-        if (lastPong == DateTime.MinValue) { lastPong = DateTime.Now; framesAtPong = framesIn; }
-        if (looseOk && framesIn - framesAtPong > 20 && (DateTime.Now - lastPong).TotalSeconds > PONG_WAIT)
+        if (s.LastPong == DateTime.MinValue) { s.LastPong = DateTime.Now; s.FramesAtPong = s.Frames; }
+        if (s.LooseOk && s.Frames - s.FramesAtPong > 20 && (DateTime.Now - s.LastPong).TotalSeconds > PONG_WAIT)
         {
-            looseOk = false;
-            Log("不可靠包收不到回应，全部改走可靠通道");
+            s.LooseOk = false;
+            Log("和 " + s.Name + " 之间的不可靠包收不到回应，全部改走可靠通道");
         }
+    }
+
+    // ---------------------------------------------------------------- the players' slots
+
+    static void OpenSlots(bool host)
+    {
+        slots.Clear();
+        foreach (char l in host ? new[] { 'B', 'C', 'D' } : new[] { 'B' })
+        {
+            string down = Path.Combine(dir, "VBMP_link_A2" + l + ".bin"), up = Path.Combine(dir, "VBMP_link_" + l + "2A.bin");
+            var s = new Slot { Letter = l, OutPath = host ? down : up, InPath = host ? up : down };
+            s.OutOffset = LastBoundary(s.OutPath);
+            slots.Add(s);
+        }
+    }
+
+    // Somebody new: the place they had before, else one nobody used yet, else the one free longest.
+    static Slot Seat(ulong id)
+    {
+        Slot best = null;
+        foreach (var s in slots)
+        {
+            if (s.Peer != 0) continue;
+            if (s.Last == id) { best = s; break; }
+            if (best == null || s.Freed < best.Freed) best = s;
+        }
+        if (best == null) return null;
+        best.Peer = best.Last = id; best.Name = Name(id);
+        best.Heard = DateTime.Now; best.Heard1 = false; best.InLen = 0;
+        best.LooseOk = true; best.LastPong = DateTime.MinValue; best.Frames = best.FramesAtPong = 0;
+        return best;
+    }
+
+    static void Free(Slot s)
+    {
+        knocked.Remove(s.Peer);
+        s.Peer = 0; s.Heard1 = false; s.InLen = 0; s.Freed = DateTime.Now;
+    }
+
+    // What the game wrote for this player: whole frames go out; with nobody there they are dropped
+    // (HELLO is sent again every second anyway).
+    static bool Pump(Slot s)
+    {
+        long len = FileLen(s.OutPath);
+        if (len < s.OutOffset) { s.OutOffset = 0; s.Pending.Clear(); }
+        bool any = len > s.OutOffset;
+        if (any)
+        {
+            byte[] data = ReadRange(s.OutPath, s.OutOffset, Math.Min(len - s.OutOffset, 4 << 20));
+            s.OutOffset += data.Length;
+            s.Pending.AddRange(data);
+        }
+        if (s.Pending.Count > 0)
+        {
+            byte[] arr = s.Pending.ToArray(); int f;
+            int used = s.Peer != 0 ? SendFrames(s, arr) : CompleteFrames(arr, arr.Length, out f);
+            if (used > 0) s.Pending.RemoveRange(0, used);
+        }
+        return any;
+    }
+
+    static void Take(Slot s, byte[] buf, int got)
+    {
+        s.Heard = DateTime.Now; s.Heard1 = true;
+        if (s.InLen + got > s.In.Length) Array.Resize(ref s.In, Math.Max(s.In.Length * 2, s.InLen + got));
+        Buffer.BlockCopy(buf, 0, s.In, s.InLen, got); s.InLen += got;
+        int frames; int whole = CompleteFrames(s.In, s.InLen, out frames);
+        if (whole == 0) return;
+        Append(s.InPath, s.In, 0, whole);
+        s.Frames += frames;
+        WatchPongs(s, s.In, whole);
+        Buffer.BlockCopy(s.In, whole, s.In, 0, s.InLen - whole); s.InLen -= whole;
+        framesIn += frames; bytesIn += whole;
+    }
+
+    // Host: a REJECT frame (codec.lua: "VB", version 1, kind 3, sender, text) for somebody there is no place for.
+    static readonly Dictionary<ulong, DateTime> toldFull = new Dictionary<ulong, DateTime>();
+    static void TellFull(ulong id)
+    {
+        DateTime at;
+        if (toldFull.TryGetValue(id, out at) && (DateTime.Now - at).TotalSeconds < 3) return;
+        if (!toldFull.ContainsKey(id)) Log("房间满了，" + Name(id) + " 进不来");
+        toldFull[id] = DateTime.Now;
+        byte[] text = Encoding.UTF8.GetBytes("房间已满（最多 4 人）");
+        var ms = new MemoryStream(); var w = new BinaryWriter(ms);
+        w.Write((ushort)(13 + text.Length)); w.Write((byte)'V'); w.Write((byte)'B'); w.Write((byte)1); w.Write((byte)3); w.Write((long)1);
+        w.Write((byte)text.Length); w.Write(text); w.Flush();
+        send(id, ms.ToArray(), SEND_RELIABLE);
+    }
+
+    static void HostPacket(ulong from, byte[] buf, int got)
+    {
+        var s = SlotOf(from);
+        if (got == 1 && buf[0] == 0xFF)
+        {
+            if (s != null) { Log(s.Name + " 离开了"); Free(s); }
+            knocked.Remove(from);
+            return;
+        }
+        if (s == null)
+        {
+            if (!isFriend(from)) { if (knocked.Add(from)) Log("忽略非好友 " + Name(from) + " 的包"); return; }
+            s = Seat(from);
+            if (s == null) { TellFull(from); return; }
+            Log(s.Name + " 连上了（位置 " + s.Letter + "）");
+            WriteStatus("connected", "已连上 " + Names());
+        }
+        Take(s, buf, got);
+    }
+
+    static void DropSilent()
+    {
+        foreach (var s in slots)
+            if (s.Peer != 0 && (DateTime.Now - s.Heard).TotalSeconds > PEER_TIMEOUT)
+            {
+                Log(s.Name + " " + PEER_TIMEOUT + " 秒没有消息，当作已离开");
+                Free(s);
+            }
     }
 
     // P2PSessionState_t: uint8 active, connecting, error, usingRelay; int32 bytesQueued, packetsQueued;
@@ -478,7 +626,7 @@ public static class VbmpSteam
     static ulong FindHost(string fixedHost)
     {
         ulong fixedId;
-        if (ulong.TryParse(fixedHost, out fixedId) && fixedId != 0) return fixedId;
+        if (ulong.TryParse(fixedHost, out fixedId) && fixedId != 0) return isFriend(fixedId) ? fixedId : 0;
         int n = SteamAPI_ISteamFriends_GetFriendCount(friends, FRIEND_IMMEDIATE);
         var playing = new List<ulong>();
         var info = new byte[24];
@@ -501,9 +649,8 @@ public static class VbmpSteam
         statusPath = Path.Combine(dir, "VBMP_steam_status.txt");
         sessionPath = Path.Combine(dir, "VBMP_steam_session.txt");
         bool host = role == "host";
-        outPath = Path.Combine(dir, host ? "VBMP_link_A2B.bin" : "VBMP_link_B2A.bin");
-        inPath = Path.Combine(dir, host ? "VBMP_link_B2A.bin" : "VBMP_link_A2B.bin");
         if (!Init()) return 1;
+        OpenSlots(host);
         SteamAPI_ISteamFriends_SetRichPresence(friends, Z("vbmp"), Z(host ? "host" : "client"));
         if (Version != "") SteamAPI_ISteamFriends_SetRichPresence(friends, Z("vbmpver"), Z(Version));
         string hostVer = "";
@@ -511,13 +658,11 @@ public static class VbmpSteam
         WriteStatus(host ? "hosting" : "searching", host ? "等待好友加入" : "正在找开房的好友");
         Log(host ? "开房中：好友加入时会自动连上" : "正在好友里找开房的人……");
 
-        long outOffset = LastBoundary(outPath);
-        var pending = new List<byte>();
         var buf = new byte[1 << 20];
-        var inBuf = new byte[1 << 20]; int inLen = 0;
         ulong hostId = 0;
-        DateTime nextScan = DateTime.MinValue, nextCheck = DateTime.MinValue, nextReport = DateTime.Now.AddSeconds(10), nextStatus = DateTime.MinValue;
-        ulong lastSender = 0;
+        string friendsPath = Path.Combine(dir, "VBMP_steam_friends.txt"), cmdPath = Path.Combine(dir, "VBMP_steam_cmd.txt");
+        try { File.Delete(friendsPath); File.Delete(cmdPath); } catch { }
+        DateTime nextScan = DateTime.MinValue, nextCheck = DateTime.MinValue, nextReport = DateTime.Now.AddSeconds(10), nextStatus = DateTime.MinValue, nextFriends = DateTime.MinValue;
 
         StartWatchdog();
         while (true)
@@ -528,19 +673,12 @@ public static class VbmpSteam
                 nextCheck = DateTime.Now.AddSeconds(1);
                 if (!SessionWanted()) { Log("游戏结束了这次联机，退出"); break; }
                 if (!GameRunning()) { Log("游戏已退出，退出"); break; }
-                if (host)
-                {
-                    foreach (var p in new List<ulong>(peers.Keys))
-                    {
-                        DateTime seen;
-                        if (heard.TryGetValue(p, out seen) && (DateTime.Now - seen).TotalSeconds > PEER_TIMEOUT)
-                        {
-                            Log(peers[p] + " " + PEER_TIMEOUT + " 秒没有消息，当作已离开");
-                            peers.Remove(p); heard.Remove(p); knocked.Remove(p);
-                            inLen = 0; lastSender = 0;
-                        }
-                    }
-                }
+                if (host) { DropSilent(); InviteCommands(cmdPath); }
+            }
+            if (host && DateTime.Now > nextFriends)
+            {
+                nextFriends = DateTime.Now.AddSeconds(5);
+                try { WriteFriends(friendsPath); } catch (Exception e) { Log("好友列表出错：" + e.Message); nextFriends = DateTime.Now.AddMinutes(1); }
             }
             bool idle = true;
 
@@ -548,7 +686,7 @@ public static class VbmpSteam
             {
                 if (host)
                 {
-                    if (SteamAPI_ISteamFriends_GetFriendRelationship(friends, remote) == REL_FRIEND)
+                    if (isFriend(remote))
                     {
                         SteamAPI_ISteamNetworking_AcceptP2PSessionWithUser(net, remote);
                         Log("接受了 " + Name(remote) + " 的连接");
@@ -558,7 +696,7 @@ public static class VbmpSteam
                 else if (remote == hostId) SteamAPI_ISteamNetworking_AcceptP2PSessionWithUser(net, remote);
             });
 
-            if (host && peers.Count == 0 && DateTime.Now > nextScan)
+            if (host && Connected() < slots.Count && DateTime.Now > nextScan)
             {
                 nextScan = DateTime.Now.AddSeconds(2);
                 try { KnockOnJoiners(); } catch (Exception e) { Log("主动连接出错：" + e.Message); }
@@ -571,37 +709,17 @@ public static class VbmpSteam
                 if (hostId != 0)
                 {
                     SteamAPI_ISteamNetworking_AcceptP2PSessionWithUser(net, hostId);
-                    peers[hostId] = Name(hostId);
-                    outOffset = LastBoundary(outPath); pending.Clear();
+                    slots[0].OutOffset = LastBoundary(slots[0].OutPath); slots[0].Pending.Clear();
+                    Seat(hostId);
                     foundAt = DateTime.Now;
                     hostVer = S(SteamAPI_ISteamFriends_GetFriendRichPresence(friends, hostId, Z("vbmpver")));
-                    Log("找到房主：" + peers[hostId] + "（房主的 VBMP " + (hostVer != "" ? hostVer : "是 0.9.1 或更早，没有版本信息") + "，我的 " + Version + "）");
-                    WriteStatus("connecting", "找到房主 " + peers[hostId]);
+                    Log("找到房主：" + slots[0].Name + "（房主的 VBMP " + (hostVer != "" ? hostVer : "是 0.9.1 或更早，没有版本信息") + "，我的 " + Version + "）");
+                    WriteStatus("connecting", "找到房主 " + slots[0].Name);
                 }
                 else WriteStatus("searching", "没有找到开房的好友（房主要先开房；双方必须是 Steam 好友）");
             }
 
-            // outgoing: whole frames from our link file, reliable, to the host / every client
-            long len = FileLen(outPath);
-            if (len < outOffset) { outOffset = 0; pending.Clear(); }
-            if (len > outOffset)
-            {
-                byte[] data = ReadRange(outPath, outOffset, Math.Min(len - outOffset, 4 << 20));
-                outOffset += data.Length;
-                pending.AddRange(data);
-                idle = false;
-            }
-            if (pending.Count > 0 && peers.Count > 0)
-            {
-                int used = SendFrames(pending.ToArray());
-                if (used > 0) pending.RemoveRange(0, used);
-            }
-            else if (pending.Count > 0 && peers.Count == 0)
-            {
-                // nobody to send to yet: drop whole frames (HELLO is resent every second anyway)
-                byte[] arr = pending.ToArray(); int f; int whole = CompleteFrames(arr, arr.Length, out f);
-                pending.RemoveRange(0, whole);
-            }
+            foreach (var sl in slots) if (Pump(sl)) idle = false;
 
             // incoming
             uint size;
@@ -614,63 +732,27 @@ public static class VbmpSteam
                 if (seenSenders.Add(from))
                     Log(string.Format("第一次收到 {0} 的包：{1} 字节，好友关系 {2}", Name(from), got,
                         SteamAPI_ISteamFriends_GetFriendRelationship(friends, from)));
-                if (host && got == 1 && buf[0] == 0xFF)
-                {
-                    if (peers.ContainsKey(from)) { Log(peers[from] + " 离开了"); peers.Remove(from); heard.Remove(from); inLen = 0; lastSender = 0; }
-                    knocked.Remove(from);
-                    continue;
-                }
+                if (host) { HostPacket(from, buf, (int)got); continue; }
+                if (from != hostId) { if (knocked.Add(from)) Log("忽略不是房主的 " + Name(from) + " 发来的包"); continue; }
                 if (got == 1 && buf[0] == 0xFF)
                 {
                     // the host's knock (see KnockOnJoiners): opens the session, carries no data
-                    if (!host && from == hostId && knocked.Add(from)) Log("收到房主的连接");
+                    if (knocked.Add(from)) Log("收到房主的连接");
                     continue;
                 }
-                if (host)
-                {
-                    if (!peers.ContainsKey(from))
-                    {
-                        int rel = SteamAPI_ISteamFriends_GetFriendRelationship(friends, from);
-                        if (rel != REL_FRIEND) { if (knocked.Add(from)) Log("忽略非好友 " + Name(from) + " 的包（好友关系 " + rel + "）"); continue; }
-                        if (peers.Count >= 1) { Log("已经有一个队友了，忽略 " + Name(from)); continue; }
-                        peers[from] = Name(from);
-                        // outOffset follows the file even with nobody connected (whole frames are
-                        // dropped below), so only whole frames need dropping here; reading the
-                        // whole link file again is not needed
-                        { byte[] pa = pending.ToArray(); int pf; pending.RemoveRange(0, CompleteFrames(pa, pa.Length, out pf)); }
-                        inLen = 0;
-                        Log(peers[from] + " 连上了");
-                        WriteStatus("connected", peers[from] + " 已连上");
-                    }
-                }
-                else
-                {
-                    if (from != hostId) { if (knocked.Add(from)) Log("忽略不是房主的 " + Name(from) + " 发来的包"); continue; }
-                    if (lastSender != hostId) { Log("和房主连上了"); WriteStatus("connected", "已连上房主 " + peers[hostId]); }
-                }
-                lastSender = from;
-                if (host) heard[from] = DateTime.Now;
-                if (inLen + (int)got > inBuf.Length) Array.Resize(ref inBuf, Math.Max(inBuf.Length * 2, inLen + (int)got));
-                Buffer.BlockCopy(buf, 0, inBuf, inLen, (int)got); inLen += (int)got;
-                int frames; int whole = CompleteFrames(inBuf, inLen, out frames);
-                if (whole > 0)
-                {
-                    Append(inPath, inBuf, 0, whole);
-                    WatchPongs(inBuf, whole);
-                    Buffer.BlockCopy(inBuf, whole, inBuf, 0, inLen - whole); inLen -= whole;
-                    framesIn += frames; bytesIn += whole;
-                }
+                if (!slots[0].Heard1) { Log("和房主连上了"); WriteStatus("connected", "已连上房主 " + slots[0].Name); }
+                Take(slots[0], buf, (int)got);
             }
 
             if (DateTime.Now > nextStatus)
             {
                 nextStatus = DateTime.Now.AddSeconds(2);
-                string state = peers.Count > 0 && lastSender != 0 ? "connected" : (host ? "hosting" : (hostId != 0 ? "connecting" : "searching"));
-                string detail = state == "connected" ? "已连上 " + string.Join("、", peers.Values) : (host ? "等待好友加入" : (hostId != 0 ? "正在连接房主 " + peers[hostId] : "没有找到开房的好友（房主要先开房；双方必须是 Steam 好友）"));
+                string state = AnyHeard() ? "connected" : (host ? "hosting" : (hostId != 0 ? "connecting" : "searching"));
+                string detail = state == "connected" ? "已连上 " + Names() : (host ? "等待好友加入" : (hostId != 0 ? "正在连接房主 " + slots[0].Name : "没有找到开房的好友（房主要先开房；双方必须是 Steam 好友）"));
                 if (state == "connecting" && bytesIn == 0 && (DateTime.Now - foundAt).TotalSeconds > 20)
                     detail = hostVer == ""
-                        ? "房主 " + peers[hostId] + " 没有回应：他的 VBMP 是旧版本。请他重启游戏两次更新到最新版，再重新开房"
-                        : "房主 " + peers[hostId] + " 没有回应：请他点 [离开联机] 再 [继续并开房]，然后你重新加入";
+                        ? "房主 " + slots[0].Name + " 没有回应：他的 VBMP 是旧版本。请他重启游戏两次更新到最新版，再重新开房"
+                        : "房主 " + slots[0].Name + " 没有回应：请他点 [离开联机] 再 [继续并开房]，然后你重新加入";
                 WriteStatus(state, detail);
             }
             if (DateTime.Now > nextReport)
@@ -693,6 +775,177 @@ public static class VbmpSteam
         return 0;
     }
 
+    // ---------------------------------------------------------------- inviting
+
+    // Two ways at once. In our rich presence "vbmpinv" the ids we invited: a friend whose game is in
+    // the main menu runs -Role watch and sees it at once. And a real Steam invitation, sent as the
+    // game itself (-Role invite, a process of its own because of the other app id): it shows in
+    // Steam's chat even when the friend's game is not running, and accepting it starts the game.
+    static readonly List<ulong> invited = new List<ulong>();
+    static void InviteCommands(string path)
+    {
+        string[] lines;
+        try { if (!File.Exists(path)) return; lines = File.ReadAllLines(path); File.Delete(path); } catch { return; }
+        foreach (string line in lines)
+        {
+            ulong id;
+            if (!line.StartsWith("invite ") || !ulong.TryParse(line.Substring(7).Trim(), out id) || !isFriend(id)) continue;
+            invited.Remove(id); invited.Add(id);
+            while (invited.Count > 8) invited.RemoveAt(0);
+            bool ok = SteamAPI_ISteamFriends_SetRichPresence(friends, Z("vbmpinv"), Z(string.Join(",", invited)));
+            Log("邀请了 " + Name(id) + "（" + (ok ? "已发布" : "发布失败") + "）");
+        }
+    }
+
+    static void Replace(string path, string text)
+    {
+        string tmp = path + ".tmp";
+        File.WriteAllText(tmp, text, new UTF8Encoding(false));
+        if (File.Exists(path)) File.Delete(path);
+        File.Move(tmp, path);
+    }
+
+    static string OneLine(string s) { return s.Replace("\t", " ").Replace("\r", " ").Replace("\n", " "); }
+
+    // Friends who are online, for the invite page: "<id>\t<0 online, 1 in the game, 2 VBMP open, 3 here>\t<name>"
+    static void WriteFriends(string path)
+    {
+        var sb = new StringBuilder("ok\n");
+        var info = new byte[24];
+        int n = SteamAPI_ISteamFriends_GetFriendCount(friends, FRIEND_IMMEDIATE);
+        for (int i = 0; i < n; i++)
+        {
+            ulong f = SteamAPI_ISteamFriends_GetFriendByIndex(friends, i, FRIEND_IMMEDIATE);
+            if (SteamAPI_ISteamFriends_GetFriendPersonaState(friends, f) == 0) continue;
+            int state = 0;
+            if (SlotOf(f) != null) state = 3;
+            else if (S(SteamAPI_ISteamFriends_GetFriendRichPresence(friends, f, Z("vbmp"))) != "") state = 2;
+            else if (SteamAPI_ISteamFriends_GetFriendGamePlayed(friends, f, info) && (BitConverter.ToUInt64(info, 0) & 0xFFFFFF) == APPID) state = 1;
+            sb.Append(f).Append('\t').Append(state).Append('\t').Append(OneLine(Name(f))).Append('\n');
+        }
+        Replace(path, sb.ToString());
+    }
+
+    public static int Invite(string friend)
+    {
+        ulong id;
+        if (!ulong.TryParse(friend, out id) || id == 0) return 2;
+        logPath = null;
+        if (!Init()) return 1;
+        if (!isFriend(id)) { SteamAPI_Shutdown(); return 3; }
+        bool ok = SteamAPI_ISteamFriends_InviteUserToGame(friends, id, Z("vbmp_join=" + me));
+        Log("Steam 邀请：" + (ok ? "已发出" : "失败"));
+        for (int i = 0; i < 50; i++) { Dispatch(null); Thread.Sleep(20); }     // let it go out
+        SteamAPI_Shutdown();
+        return ok ? 0 : 4;
+    }
+
+    // Main menu: every few seconds, friends who host ("host\t<id>\t<name>\t<1 = invited me>"), then
+    // friends in the game without a room ("playing\t..."), like List().
+    public static int Watch(string t, string d)
+    {
+        role = "watch"; token = t; dir = d;
+        sessionPath = Path.Combine(dir, "VBMP_steam_watch_session.txt");
+        string path = Path.Combine(dir, "VBMP_steam_watch.txt");
+        if (!Init()) { Replace(path, "error\tSteam 初始化失败\n"); return 1; }
+        SteamAPI_ISteamFriends_SetRichPresence(friends, Z("vbmp"), Z("menu"));
+        string last = "";
+        DateTime next = DateTime.MinValue, ask = DateTime.MinValue;
+        StartWatchdog();
+        while (SessionWanted() && GameRunning())
+        {
+            Interlocked.Exchange(ref lastLoopTicks, DateTime.Now.Ticks);
+            Dispatch(null);
+            if (DateTime.Now > next)
+            {
+                next = DateTime.Now.AddSeconds(3);
+                bool askNow = DateTime.Now > ask;
+                if (askNow) ask = DateTime.Now.AddSeconds(15);
+                var sb = new StringBuilder("ok\n"); var playing = new StringBuilder(); var info = new byte[24];
+                int n = SteamAPI_ISteamFriends_GetFriendCount(friends, FRIEND_IMMEDIATE);
+                for (int i = 0; i < n; i++)
+                {
+                    ulong f = SteamAPI_ISteamFriends_GetFriendByIndex(friends, i, FRIEND_IMMEDIATE);
+                    if (askNow) SteamAPI_ISteamFriends_RequestFriendRichPresence(friends, f);
+                    if (S(SteamAPI_ISteamFriends_GetFriendRichPresence(friends, f, Z("vbmp"))) == "host")
+                    {
+                        string inv = "," + S(SteamAPI_ISteamFriends_GetFriendRichPresence(friends, f, Z("vbmpinv"))) + ",";
+                        sb.Append("host\t").Append(f).Append('\t').Append(OneLine(Name(f))).Append('\t').Append(inv.Contains("," + me + ",") ? 1 : 0).Append('\n');
+                    }
+                    else if (SteamAPI_ISteamFriends_GetFriendGamePlayed(friends, f, info) && (BitConverter.ToUInt64(info, 0) & 0xFFFFFF) == APPID)
+                        playing.Append("playing\t").Append(f).Append('\t').Append(OneLine(Name(f))).Append("\t0\n");
+                }
+                string text = sb.ToString() + playing;
+                if (text != last || !File.Exists(path)) { Replace(path, text); last = text; }
+            }
+            Thread.Sleep(250);
+        }
+        SteamAPI_ISteamFriends_ClearRichPresence(friends);
+        SteamAPI_Shutdown();
+        try { File.Delete(path); } catch { }
+        return 0;
+    }
+
+    // ---------------------------------------------------------------- selftest (tools/ci/test_steam_helper.ps1)
+
+    static byte[] Frame(byte kind, string body)
+    {
+        byte[] t = Encoding.UTF8.GetBytes(body);
+        var b = new byte[14 + t.Length];
+        b[0] = (byte)(12 + t.Length); b[2] = (byte)'V'; b[3] = (byte)'B'; b[4] = 1; b[5] = kind;
+        Buffer.BlockCopy(t, 0, b, 14, t.Length);
+        return b;
+    }
+
+    public static int SelfTest(string d)
+    {
+        dir = d; role = "host"; int bad = 0, n = 0;
+        Action<string, bool> check = delegate (string what, bool ok) { n++; if (!ok) { bad++; Console.WriteLine("FAIL " + what); } };
+        var sent = new Dictionary<ulong, List<byte[]>>();
+        send = delegate (ulong to, byte[] pkt, int type) { if (!sent.ContainsKey(to)) sent[to] = new List<byte[]>(); sent[to].Add(pkt); return true; };
+        isFriend = delegate (ulong id) { return id < 100; };
+        nameOf = delegate (ulong id) { return "P" + id; };
+        Func<ulong, int> got = delegate (ulong id) { return sent.ContainsKey(id) ? sent[id].Count : 0; };
+        Func<char, string> up = delegate (char l) { return Path.Combine(d, "VBMP_link_" + l + "2A.bin"); };
+        Func<char, string> down = delegate (char l) { return Path.Combine(d, "VBMP_link_A2" + l + ".bin"); };
+        foreach (char l in "BCD") { File.WriteAllBytes(up(l), new byte[0]); File.WriteAllBytes(down(l), new byte[0]); }
+        byte[] f = Frame(1, "hello");
+        OpenSlots(true);
+        HostPacket(11, f, f.Length); HostPacket(12, f, f.Length); HostPacket(13, f, f.Length);
+        check("one place each", SlotOf(11).Letter == 'B' && SlotOf(12).Letter == 'C' && SlotOf(13).Letter == 'D');
+        check("frames in their own files", FileLen(up('B')) == f.Length && FileLen(up('C')) == f.Length && FileLen(up('D')) == f.Length);
+        HostPacket(500, f, f.Length);
+        check("no strangers", SlotOf(500) == null && got(500) == 0);
+        HostPacket(14, f, f.Length);
+        check("a fifth player is told", got(14) == 1 && sent[14][0][5] == 3 && Encoding.UTF8.GetString(sent[14][0]).Contains("房间已满"));
+        HostPacket(14, f, f.Length);
+        check("not at every packet", got(14) == 1);
+        Append(down('C'), f, 0, f.Length);
+        foreach (var s in slots) Pump(s);
+        check("only the player it is for", got(12) == 1 && got(11) == 0 && got(13) == 0 && sent[12][0].Length == f.Length);
+        Append(down('B'), f, 0, 5); foreach (var s in slots) Pump(s);
+        check("half a frame waits", got(11) == 0);
+        Append(down('B'), f, 5, f.Length - 5); foreach (var s in slots) Pump(s);
+        check("and goes when complete", got(11) == 1);
+        HostPacket(13, f, 5); HostPacket(12, f, f.Length); HostPacket(13, Tail(f, 5), f.Length - 5);
+        check("two players' halves do not mix", FileLen(up('D')) == 2 * f.Length && FileLen(up('C')) == 2 * f.Length);
+        HostPacket(12, BYE, 1);
+        check("goodbye frees the place", SlotOf(12) == null && Connected() == 2);
+        Append(down('C'), f, 0, f.Length); foreach (var s in slots) Pump(s);
+        check("nothing to a player who left", got(12) == 1);
+        HostPacket(14, f, f.Length);
+        check("the next one gets the place", SlotOf(14) != null && SlotOf(14).Letter == 'C');
+        SlotOf(11).Heard = DateTime.Now.AddSeconds(-PEER_TIMEOUT - 1); DropSilent();
+        check("a silent player is dropped", SlotOf(11) == null && SlotOf(13) != null);
+        HostPacket(14, BYE, 1); HostPacket(11, f, f.Length);
+        check("a player gets their old place back", SlotOf(11).Letter == 'B');
+        OpenSlots(false);
+        check("a client has one link", slots.Count == 1 && slots[0].OutPath == up('B') && slots[0].InPath == down('B'));
+        Console.WriteLine("steam helper: " + (n - bad) + "/" + n + " ok");
+        return bad == 0 ? 0 : 1;
+    }
+    static byte[] Tail(byte[] b, int from) { var t = new byte[b.Length - from]; Buffer.BlockCopy(b, from, t, 0, t.Length); return t; }
+
     public static void Load(string dll)
     {
         if (LoadLibrary(dll) == IntPtr.Zero) throw new Exception("LoadLibrary failed: " + dll + " (" + Marshal.GetLastWin32Error() + ")");
@@ -701,20 +954,23 @@ public static class VbmpSteam
 '@
 
 Add-Type -TypeDefinition $code -Language CSharp
+if ($Role -eq 'selftest') { exit [VbmpSteam]::SelfTest($Dir) }
 [VbmpSteam]::Load($Dll)
+if ($Role -eq 'invite') { [VbmpSteam]::P2PAppId = 2615540; exit [VbmpSteam]::Invite($HostId) }
 [VbmpSteam]::P2PAppId = $AppId
 $verFile = Join-Path (Split-Path $PSScriptRoot) 'version.txt'
 if (Test-Path $verFile) { [VbmpSteam]::Version = (Get-Content $verFile -Raw).Trim() }
 try { [Console]::Title = "VBMP Steam 联机 - $Role（不要关）" } catch { }
 # Only one session helper per PC: end leftovers of earlier sessions (a stuck one keeps the
 # Steam app 480 registration and can take the friend's packets; see StartWatchdog).
-if ($Role -eq 'host' -or $Role -eq 'client') {
+if ($Role -in 'host', 'client', 'watch') {
     try {
         Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
-            Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'vbmp-steam\.ps1' -and $_.CommandLine -match ('-Role ' + $Role + '\b') } |
+            Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'vbmp-steam\.ps1' -and $_.CommandLine -match $(if ($Role -eq 'watch') { '-Role watch\b' } else { '-Role (host|client|watch)\b' }) } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     } catch { }
 }
 if ($Role -eq 'probe') { exit [VbmpSteam]::Probe($Dir) }
 if ($Role -eq 'list') { exit [VbmpSteam]::List($Dir) }
+if ($Role -eq 'watch') { exit [VbmpSteam]::Watch($Token, $Dir) }
 exit [VbmpSteam]::Run($Role, $Token, $Dir, $HostId)

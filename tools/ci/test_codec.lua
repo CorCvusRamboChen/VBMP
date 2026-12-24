@@ -8,7 +8,7 @@ local function close(a, b)
     return a == b
 end
 local cases = {
-    { T.HELLO, 9, "Player" }, { T.WELCOME, "Host" }, { T.REJECT, "mod build mismatch: host 10, you 9" },
+    { T.HELLO, 9, "Player" }, { T.WELCOME, "Host", 3 }, { T.REJECT, "mod build mismatch: host 10, you 9" },
     { T.LEVEL, "/Game/ProjectLima/Levels/MainLevels/Biome_05/LV_P_MainLevel_B05" },
     { T.PING, 12.5 }, { T.PONG, 12.5 }, { T.WORLD_SAVE, 3, 200588, 30000, "GVAS\0\1\2" },
     { T.MISSION, "BP_Mission_Extraction_C", 1041, -199280, 5760, 4 },
@@ -17,6 +17,7 @@ local cases = {
     { T.LOG_REQ, 1 }, { T.LOG_CHUNK, "steam", 70000, 30000, "12:00:01  Steam\n" },
     { T.BOSS_BAR, 1, 52000, 52000, 0, 0, "Boss", 2, 3 },
     { T.REVIVING, 76561197960265730, 45 }, { T.MARK, -920.5, -199300.25, 5870.5, 1 },
+    { T.ROSTER, "3\t45\tPlayer" }, { T.SAY, 2 }, { T.GIVE, 3, 7, 0, 1, "/Game/X/DA_W_Orb-E.DA_W_Orb-E" }, { T.GIVE_REPLY, 2, 7, 1 },
     { T.RESYNC, "LV_P_MainLevel_B04" }, { T.GAME_INFO, "26948067", "0.14.0" },
     { T.ENEMY_ANIM, 7, 1, 1.25, 0.5, "/Game/X/AM_Mutt.AM_Mutt", "None" },
     { T.ABILITY, "ImpactGrenade", -919.5, -199294.25, 5877, 0, 21.25, 0, 2702.5, 0, 1054.75 },

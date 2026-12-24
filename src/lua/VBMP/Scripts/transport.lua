@@ -152,73 +152,88 @@ function M.loopback(log, delaySeconds)
 end
 
 ---------------------------------------------------------------------------------------------
--- localfile: two game processes on the same PC (dual-instance testing). Each direction is an
--- append-only file of length-prefixed frames ("<s2"); the reader remembers its offset and only
--- consumes complete frames. Slot A is id 1, slot B is id 2 (fake SteamIDs).
--- The same files carry the two-PC game: tools/dist/vbmp-bridge.ps1 on each PC pipes the outgoing
--- file to the other PC over TCP and appends what arrives to the incoming file (frames whole).
+-- localfile: files between game processes on one PC. Each direction is an append-only file of
+-- length-prefixed frames ("<s2"); the reader remembers its offset and only consumes complete
+-- frames. The host is slot A (id 1); its clients are B, C, D (ids 2, 3, 4), each with its own pair
+-- of files, so the host can talk to one of them alone (0.16.0; before, everything went to everyone).
+-- The same files carry the game over the network: the helper process (steam/vbmp-steam.ps1, or
+-- tools/dist/vbmp-bridge.ps1 for one friend over TCP) moves the frames between them and the other
+-- PCs. A client's own PC always uses the B files; which player it is, WELCOME tells it (selfId).
 -- dir: folder of the link files (default Saved\).
+
+local LETTERS = { "A", "B", "C", "D" }
+M.MAX_PLAYERS = #LETTERS
 
 function M.localfile(log, slot, dir)
     local saved = dir or ((os.getenv("LOCALAPPDATA") or ".") .. "\\VOIDBREAKER\\Saved\\")
-    local other = slot == "A" and "B" or "A"
-    local T = {
-        kind = "localfile",
-        selfId = slot == "A" and 1 or 2,
-        peerId = slot == "A" and 2 or 1,
-    }
-    local outPath = saved .. "VBMP_link_" .. slot .. "2" .. other .. ".bin"
-    local inPath = saved .. "VBMP_link_" .. other .. "2" .. slot .. ".bin"
-    local offset = 0
+    local selfId = 1
+    for i, l in ipairs(LETTERS) do if l == slot then selfId = i end end
+    local host = selfId == 1
+    local T = { kind = "localfile", selfId = selfId, peerId = not host and 1 or nil }
     local stats = { sent = 0, recv = 0, sendFail = 0, handlerErrors = 0 }
     T.stats = stats
-    -- Frames wait here and go out in one write per net step (T.flush): with 20 enemies at 20 Hz,
-    -- opening and closing the file per message was hundreds of file opens a second on the game thread.
-    local pending = {}
+    -- Frames wait in a link's `pending` and go out in one write per net step (T.flush): with 20
+    -- enemies at 20 Hz, opening and closing the file per message was hundreds of file opens a
+    -- second on the game thread.
+    local links, byId = {}, {}
+    for i, l in ipairs(LETTERS) do
+        if host and i > 1 or not host and i == 1 then
+            local k = { id = i, offset = 0, pending = {},
+                out = saved .. "VBMP_link_" .. slot .. "2" .. l .. ".bin", inp = saved .. "VBMP_link_" .. l .. "2" .. slot .. ".bin" }
+            links[#links + 1], byId[i] = k, k
+        end
+    end
 
     function T.init()
-        pending = {}
-        -- Start our direction fresh; the reader resets its offset when the file shrinks.
-        local f = io.open(outPath, "wb")
-        if not f then return false, "cannot write " .. outPath .. "（先启动 VBMP 联机桥接）" end
-        f:close()
-        local i = io.open(inPath, "rb")
-        if i then offset = i:seek("end"); i:close() end   -- ignore frames from an older run
+        for _, k in ipairs(links) do
+            k.pending = {}
+            -- Start our direction fresh; the reader resets its offset when the file shrinks.
+            local f = io.open(k.out, "wb")
+            if not f then return false, "cannot write " .. k.out end
+            f:close()
+            local i = io.open(k.inp, "rb")
+            if i then k.offset = i:seek("end"); i:close() end   -- ignore frames from an older run
+        end
         return true
     end
 
     function T.accept() return true end
 
-    function T.send(_, bytes)
-        pending[#pending + 1] = string.pack("<s2", bytes)
-        if #pending >= 256 then T.flush() end
+    local function flush(k)
+        local n = #k.pending
+        if n == 0 then return end
+        local f = io.open(k.out, "ab")
+        if not f then
+            stats.sendFail = stats.sendFail + 1
+            if n > 20000 then k.pending = {} end
+            return
+        end
+        f:write(table.concat(k.pending))
+        f:close()
+        k.pending = {}
+        stats.sent = stats.sent + n
+    end
+
+    -- A client has one link, whoever the message is for: the host passes it on.
+    function T.send(to, bytes)
+        local k = host and byId[to] or not host and links[1]
+        if not k then return end
+        k.pending[#k.pending + 1] = string.pack("<s2", bytes)
+        if #k.pending >= 256 then flush(k) end
     end
 
     -- Everything queued since the last call, in order. A file that cannot be opened keeps the
     -- queue for the next step (dropping it would lose reliable messages), up to a limit.
-    function T.flush()
-        local n = #pending
-        if n == 0 then return end
-        local f = io.open(outPath, "ab")
-        if not f then
-            stats.sendFail = stats.sendFail + 1
-            if n > 20000 then pending = {} end
-            return
-        end
-        f:write(table.concat(pending))
-        f:close()
-        pending = {}
-        stats.sent = stats.sent + n
-    end
+    function T.flush() for _, k in ipairs(links) do flush(k) end end
 
-    function T.poll(handler)
-        local f = io.open(inPath, "rb")
+    local function read(k, handler)
+        local f = io.open(k.inp, "rb")
         if not f then return end
         local size = f:seek("end")
-        if size < offset then offset = 0 end              -- the other side restarted its file
-        if size == offset then f:close(); return end
-        f:seek("set", offset)
-        local data = f:read(size - offset)
+        if size < k.offset then k.offset = 0 end          -- the other side restarted its file
+        if size == k.offset then f:close(); return end
+        f:seek("set", k.offset)
+        local data = f:read(size - k.offset)
         f:close()
         local pos = 1
         while pos + 1 <= #data do
@@ -227,6 +242,9 @@ function M.localfile(log, slot, dir)
             local bytes = data:sub(pos + 2, pos + 1 + n)
             pos = pos + 2 + n
             stats.recv = stats.recv + 1
+            -- Whose link it came in on is who sent it: a client says "2" until it is told its id,
+            -- and none can speak for another. (Header: "VB", version, kind, sender; codec.lua.)
+            if host and #bytes >= 12 then bytes = bytes:sub(1, 4) .. string.pack("<i8", k.id) .. bytes:sub(13) end
             -- One message that throws must not stop the ones behind it: it used to abort before
             -- the offset moved, so the same batch came back every step and nothing was sent.
             local ok, err = pcall(handler, bytes)
@@ -237,8 +255,10 @@ function M.localfile(log, slot, dir)
                 end
             end
         end
-        offset = offset + pos - 1
+        k.offset = k.offset + pos - 1
     end
+
+    function T.poll(handler) for _, k in ipairs(links) do read(k, handler) end end
 
     return T
 end
