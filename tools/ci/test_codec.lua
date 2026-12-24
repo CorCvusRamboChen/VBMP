@@ -16,6 +16,8 @@ local cases = {
     { T.PLAYER_FIRE, -900.5, -199280.25, 5900, 270.5, -3.25 },
     { T.LOG_REQ, 1 }, { T.LOG_CHUNK, "steam", 70000, 30000, "12:00:01  Steam\n" },
     { T.BOSS_BAR, 1, 52000, 52000, 0, 0, "Boss", 2, 3 },
+    { T.RESYNC, "LV_P_MainLevel_B04" }, { T.GAME_INFO, "26948067", "0.14.0" },
+    { T.ENEMY_ANIM, 7, 1, 1.25, 0.5, "/Game/X/AM_Mutt.AM_Mutt", "None" },
     { T.ABILITY, "ImpactGrenade", -919.5, -199294.25, 5877, 0, 21.25, 0, 2702.5, 0, 1054.75 },
 }
 local bad = 0

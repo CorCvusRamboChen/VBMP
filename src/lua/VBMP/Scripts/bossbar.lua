@@ -24,6 +24,7 @@ function M.new(log, opts)
     local hooked, replaying = false, false
     local pendingSet, setT = nil, 0
     local bar = nil          -- client: our own bar widget
+    local cur = nil          -- host: the bar as it is now, for a client that arrives mid-fight: { init, set, stage }
     local pc = opts.playerController
 
     local function f(param) local ok, v = pcall(function() return param:get() end); return ok and v or nil end
@@ -61,8 +62,32 @@ function M.new(log, opts)
         if B.role == "client" and #B.inbox < 32 then table.insert(B.inbox, { op, a, b, c, d, name, flags, stages }) end
     end
 
+    local function dropBar()
+        if valid(bar) then pcall(function() bar:RemoveFromParent() end) end
+        bar = nil
+    end
+
+    -- The world was (re)loaded: no fight, and a widget of the old world is not on screen any more
+    -- even while it still passes IsValid.
+    function B.worldChanged()
+        dropBar()
+        B.out, B.inbox, pendingSet, cur = {}, {}, nil, nil
+    end
+
+    -- Host: the running fight's bar, to one client. sendTo(op, a, b, c, d, name, flags, stages).
+    function B.hostSendAll(sendTo)
+        if not cur or not cur.init then return end
+        sendTo(table.unpack(cur.init))
+        if cur.stage then sendTo(table.unpack(cur.stage)) end
+        if cur.set then sendTo(table.unpack(cur.set)) end
+        log("bossbar: sent the running boss bar")
+    end
+
+    -- Our bar is in the viewport by itself, on top of the death screen too: gone when we die.
+    function B.playerDied() if bar then dropBar() end end
+
     local function makeBar()
-        if valid(bar) then return bar end
+        dropBar()                       -- one fight, one bar
         local cls = StaticFindObject(CLASS)
         if not valid(cls) then pcall(LoadAsset, CLASS); cls = StaticFindObject(CLASS) end
         local owner = pc()
@@ -113,10 +138,17 @@ function M.new(log, opts)
             setT = setT + dt
             local out = B.out
             B.out = {}
-            for _, ev in ipairs(out) do send(table.unpack(ev)); B.stats.sent = B.stats.sent + 1 end
+            for _, ev in ipairs(out) do
+                if ev[1] == 1 then cur = { init = ev }
+                elseif ev[1] == 3 and cur then cur.stage = ev
+                elseif ev[1] == 4 then cur = nil end
+                send(table.unpack(ev))
+                B.stats.sent = B.stats.sent + 1
+            end
             if pendingSet and setT >= SET_EVERY then
                 setT = 0
                 send(table.unpack(pendingSet))
+                if cur then cur.set = pendingSet end
                 pendingSet = nil
                 B.stats.sent = B.stats.sent + 1
             end
@@ -128,8 +160,8 @@ function M.new(log, opts)
     end
 
     function B.clear()
-        if valid(bar) then pcall(function() bar:RemoveFromParent() end) end
-        bar = nil
+        dropBar()
+        cur = nil
         B.role, B.out, B.inbox, pendingSet = nil, {}, {}, nil
     end
 

@@ -170,10 +170,14 @@ function M.localfile(log, slot, dir)
     local outPath = saved .. "VBMP_link_" .. slot .. "2" .. other .. ".bin"
     local inPath = saved .. "VBMP_link_" .. other .. "2" .. slot .. ".bin"
     local offset = 0
-    local stats = { sent = 0, recv = 0, sendFail = 0 }
+    local stats = { sent = 0, recv = 0, sendFail = 0, handlerErrors = 0 }
     T.stats = stats
+    -- Frames wait here and go out in one write per net step (T.flush): with 20 enemies at 20 Hz,
+    -- opening and closing the file per message was hundreds of file opens a second on the game thread.
+    local pending = {}
 
     function T.init()
+        pending = {}
         -- Start our direction fresh; the reader resets its offset when the file shrinks.
         local f = io.open(outPath, "wb")
         if not f then return false, "cannot write " .. outPath .. "（先启动 VBMP 联机桥接）" end
@@ -186,11 +190,25 @@ function M.localfile(log, slot, dir)
     function T.accept() return true end
 
     function T.send(_, bytes)
+        pending[#pending + 1] = string.pack("<s2", bytes)
+        if #pending >= 256 then T.flush() end
+    end
+
+    -- Everything queued since the last call, in order. A file that cannot be opened keeps the
+    -- queue for the next step (dropping it would lose reliable messages), up to a limit.
+    function T.flush()
+        local n = #pending
+        if n == 0 then return end
         local f = io.open(outPath, "ab")
-        if not f then stats.sendFail = stats.sendFail + 1; return end
-        f:write(string.pack("<s2", bytes))
+        if not f then
+            stats.sendFail = stats.sendFail + 1
+            if n > 20000 then pending = {} end
+            return
+        end
+        f:write(table.concat(pending))
         f:close()
-        stats.sent = stats.sent + 1
+        pending = {}
+        stats.sent = stats.sent + n
     end
 
     function T.poll(handler)
@@ -209,7 +227,15 @@ function M.localfile(log, slot, dir)
             local bytes = data:sub(pos + 2, pos + 1 + n)
             pos = pos + 2 + n
             stats.recv = stats.recv + 1
-            handler(bytes)
+            -- One message that throws must not stop the ones behind it: it used to abort before
+            -- the offset moved, so the same batch came back every step and nothing was sent.
+            local ok, err = pcall(handler, bytes)
+            if not ok then
+                stats.handlerErrors = stats.handlerErrors + 1
+                if stats.handlerErrors <= 20 or stats.handlerErrors % 500 == 0 then
+                    log(string.format("message kind %s failed (%d so far): %s", tostring(bytes:byte(4)), stats.handlerErrors, tostring(err)))
+                end
+            end
         end
         offset = offset + pos - 1
     end

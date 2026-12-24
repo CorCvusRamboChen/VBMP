@@ -16,7 +16,7 @@
 #
 # 发现：房主设置 rich presence vbmp=host，客户端设置 vbmp=client。客户端在好友里找 vbmp=host 的人；
 # 找不到时，如果只有一个好友正在玩 VOID/BREAKER（appid 2615540），就连他。
-# 房主只接受好友（EFriendRelationship 3）的会话请求。所有包走可靠通道（和 TCP 桥接一样有序可靠）。
+# 房主只接受好友（EFriendRelationship 3）的会话请求。事件走可靠通道（和 TCP 桥接一样有序可靠），位置类消息走不可靠通道（Loose）。
 #
 #   -Role probe   诊断：打印自己的 SteamID、好友数，给自己发一个包
 #   -Role host / client -Token <t>   正常运行；Saved\VBMP_steam_session.txt 的内容不再是 "<Role> <t>"
@@ -92,7 +92,7 @@ public static class VbmpSteam
     [DllImport(D, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] static extern bool SteamAPI_ISteamNetworking_GetP2PSessionState(IntPtr self, ulong id, byte[] state20);
     [DllImport(D, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] static extern bool SteamAPI_ISteamNetworking_AllowP2PPacketRelay(IntPtr self, [MarshalAs(UnmanagedType.I1)] bool allow);
 
-    const int FRIEND_IMMEDIATE = 0x04, REL_FRIEND = 3, SEND_RELIABLE = 2, APPID = 2615540;   // the game (appmanifest)
+    const int FRIEND_IMMEDIATE = 0x04, REL_FRIEND = 3, SEND_RELIABLE = 2, SEND_UNRELIABLE_NODELAY = 1, APPID = 2615540;   // the game (appmanifest)
     public static int P2PAppId = APPID;   // what the helper initialises Steam as (-AppId)
     public static string Version = "";    // Mods/VBMP/version.txt; published as rich presence vbmpver (0.9.2+)
     const int CB_SESSION_REQUEST = 1202, CB_CONNECT_FAIL = 1203;
@@ -241,6 +241,70 @@ public static class VbmpSteam
 
     static void IgnoreRequest(ulong remote) { }
 
+    // Positions and the like (kinds from codec.lua) are worthless once a newer one exists, so they go
+    // unreliable: on the reliable channel one lost packet held back everything behind it (all
+    // players and enemies froze, then jumped). Packets hold whole frames either way, so helpers
+    // older than 0.14.0 read them the same. Every second one short window still goes reliable.
+    // PING/PONG go the same way and prove it works: if no PONG comes for PONG_WAIT s while other
+    // frames do, everything is sent reliable again for the rest of the session.
+    const int UNRELIABLE_MAX = 1200, KIND_STATE = 4, KIND_PING = 6, KIND_PONG = 7, KIND_ENEMY_STATE = 13, KIND_PLAYER_FIRE = 32;
+    const double PONG_WAIT = 20;
+    static bool looseOk = true;
+    static DateTime lastPong = DateTime.MinValue, keyUntil = DateTime.MinValue, nextKey = DateTime.MinValue;
+    static long framesAtPong, looseOut;
+    static bool Loose(int kind) { return kind == KIND_STATE || kind == KIND_ENEMY_STATE || kind == KIND_PING || kind == KIND_PONG || kind == KIND_PLAYER_FIRE; }
+    // byte 4 of a frame's payload: "VB", version, kind (codec.lua)
+    static int Kind(byte[] b, int frame, int n) { return n >= 4 ? b[frame + 5] : 0; }
+
+    static void SendAll(MemoryStream ms, bool loose)
+    {
+        if (ms.Length == 0) return;
+        byte[] pkt = ms.ToArray();
+        foreach (var p in peers.Keys)
+            if (!SteamAPI_ISteamNetworking_SendP2PPacket(net, p, pkt, (uint)pkt.Length, loose ? SEND_UNRELIABLE_NODELAY : SEND_RELIABLE, 0) && !loose) Log("发送失败");
+        bytesOut += pkt.Length;
+        ms.SetLength(0);
+    }
+
+    // Sends every whole frame in arr; returns the bytes used.
+    static int SendFrames(byte[] arr)
+    {
+        DateTime now = DateTime.Now;
+        if (now > nextKey) { keyUntil = now.AddMilliseconds(60); nextKey = now.AddSeconds(1); }
+        var rel = new MemoryStream(); var unr = new MemoryStream();
+        int pos = 0;
+        while (arr.Length - pos >= 2)
+        {
+            int n = arr[pos] | (arr[pos + 1] << 8);
+            if (arr.Length - pos < 2 + n) break;
+            int kind = Kind(arr, pos, n);
+            bool loose = looseOk && Loose(kind) && 2 + n <= UNRELIABLE_MAX && (now > keyUntil || kind == KIND_PING || kind == KIND_PONG);
+            var ms = loose ? unr : rel;
+            if (ms.Length > 0 && ms.Length + 2 + n > (loose ? UNRELIABLE_MAX : MAX_PACKET)) SendAll(ms, loose);
+            ms.Write(arr, pos, 2 + n);
+            pos += 2 + n; framesOut++; if (loose) looseOut++;
+        }
+        SendAll(rel, false); SendAll(unr, true);
+        return pos;
+    }
+
+    static void WatchPongs(byte[] b, int len)
+    {
+        for (int pos = 0; len - pos >= 2; )
+        {
+            int n = b[pos] | (b[pos + 1] << 8);
+            if (len - pos < 2 + n) break;
+            if (Kind(b, pos, n) == KIND_PONG) { lastPong = DateTime.Now; framesAtPong = framesIn; }
+            pos += 2 + n;
+        }
+        if (lastPong == DateTime.MinValue) { lastPong = DateTime.Now; framesAtPong = framesIn; }
+        if (looseOk && framesIn - framesAtPong > 20 && (DateTime.Now - lastPong).TotalSeconds > PONG_WAIT)
+        {
+            looseOk = false;
+            Log("不可靠包收不到回应，全部改走可靠通道");
+        }
+    }
+
     // P2PSessionState_t: uint8 active, connecting, error, usingRelay; int32 bytesQueued, packetsQueued;
     // uint32 remoteIP; uint16 remotePort (20 bytes)
     static string SessionState(ulong id)
@@ -363,11 +427,16 @@ public static class VbmpSteam
             {
                 uint len; ulong from;
                 if (SteamAPI_ISteamNetworking_ReadP2PPacket(net, buf, (uint)buf.Length, out len, out from, 0))
-                { Log("收到 " + len + " 字节，来自自己：" + (from == me)); got = true; }
+                {
+                    Log("收到 " + len + " 字节，来自自己：" + (from == me));
+                    // connected now: does the unreliable channel (positions) work too?
+                    if (len == 5) Log("给自己发不可靠包：" + SteamAPI_ISteamNetworking_SendP2PPacket(net, me, new byte[] { 86, 66, 9 }, 3, SEND_UNRELIABLE_NODELAY, 0));
+                    else got = true;
+                }
             }
             Thread.Sleep(20);
         }
-        if (!got) Log("5 秒内没收到自己发的包");
+        if (!got) Log("5 秒内没收到自己发的全部包");
         SteamAPI_ISteamFriends_ClearRichPresence(friends);
         SteamAPI_Shutdown();
         return 0;
@@ -524,17 +593,8 @@ public static class VbmpSteam
             }
             if (pending.Count > 0 && peers.Count > 0)
             {
-                byte[] arr = pending.ToArray();
-                int frames; int whole = CompleteFrames(arr, Math.Min(arr.Length, MAX_PACKET), out frames);
-                if (whole == 0 && arr.Length >= 2) whole = CompleteFrames(arr, arr.Length, out frames) > 0 ? 2 + (arr[0] | (arr[1] << 8)) : 0;
-                if (whole > 0)
-                {
-                    var pkt = new byte[whole]; Array.Copy(arr, pkt, whole);
-                    foreach (var p in peers.Keys)
-                        if (!SteamAPI_ISteamNetworking_SendP2PPacket(net, p, pkt, (uint)whole, SEND_RELIABLE, 0)) Log("发送失败");
-                    pending.RemoveRange(0, whole);
-                    framesOut += frames > 0 ? frames : 1; bytesOut += whole;
-                }
+                int used = SendFrames(pending.ToArray());
+                if (used > 0) pending.RemoveRange(0, used);
             }
             else if (pending.Count > 0 && peers.Count == 0)
             {
@@ -596,6 +656,7 @@ public static class VbmpSteam
                 if (whole > 0)
                 {
                     Append(inPath, inBuf, 0, whole);
+                    WatchPongs(inBuf, whole);
                     Buffer.BlockCopy(inBuf, whole, inBuf, 0, inLen - whole); inLen -= whole;
                     framesIn += frames; bytesIn += whole;
                 }
@@ -615,7 +676,7 @@ public static class VbmpSteam
             if (DateTime.Now > nextReport)
             {
                 nextReport = DateTime.Now.AddSeconds(10);
-                Log(string.Format("发出 {0} 包 / {1} KB   收到 {2} 包 / {3} KB", framesOut, bytesOut / 1024, framesIn, bytesIn / 1024)
+                Log(string.Format("发出 {0} 包（不可靠 {4}）/ {1} KB   收到 {2} 包 / {3} KB", framesOut, bytesOut / 1024, framesIn, bytesIn / 1024, looseOut)
                     + (!host && hostId != 0 && bytesIn == 0 ? "   会话：" + SessionState(hostId) : ""));
             }
             if (idle) Thread.Sleep(2);

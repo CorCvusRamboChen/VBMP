@@ -30,24 +30,37 @@ end
 function M.new(log, saved)
     local L = { outbox = {}, inbox = {}, stats = { sent = 0, received = 0 } }
 
+    -- UE4SS.log grows for the whole run: the first request filters its last SCAN_UE4SS bytes, later
+    -- ones only what was added since (every 3 minutes on the game thread).
+    local scan = { offset = nil, text = "" }
+    local function gameLog(path)
+        local f = io.open(path, "rb")
+        if not f then return nil end
+        local size = f:seek("end")
+        if not scan.offset or size < scan.offset then scan.offset, scan.text = math.max(0, size - SCAN_UE4SS), "" end
+        f:seek("set", scan.offset)
+        local data = f:read("a") or ""
+        f:close()
+        local whole = data:match("^.*\n") or ""          -- leave a line still being written for later
+        scan.offset = scan.offset + #whole
+        local lines = {}
+        for line in whole:gmatch("[^\r\n]+") do
+            if line:find("[VBMP", 1, true) or (line:find("[Lua]", 1, true) and line:find("rror", 1, true)) then
+                lines[#lines + 1] = line
+            end
+        end
+        if #lines > 0 then scan.text = scan.text .. table.concat(lines, "\n") .. "\n" end
+        if #scan.text > MAX_EACH then scan.text = scan.text:sub(-MAX_EACH):gsub("^[^\n]*\n", "", 1) end
+        return scan.text
+    end
+
     function L.collect()
         local out = {}
         local steam = readTail(saved .. "VBMP_steam.log", MAX_EACH)
         if steam then table.insert(out, { "steam", steam }) end
         for _, p in ipairs({ "ue4ss\\UE4SS.log", "UE4SS.log" }) do
-            local all = readTail(p, SCAN_UE4SS)
-            if all then
-                local lines = {}
-                for line in all:gmatch("[^\n]+") do
-                    if line:find("[VBMP", 1, true) or (line:find("[Lua]", 1, true) and line:find("rror", 1, true)) then
-                        table.insert(lines, line)
-                    end
-                end
-                local text = table.concat(lines, "\n")
-                if #text > MAX_EACH then text = text:sub(-MAX_EACH):gsub("^[^\n]*\n", "", 1) end
-                table.insert(out, { "game", text })
-                break
-            end
+            local text = gameLog(p)
+            if text then table.insert(out, { "game", text }); break end
         end
         local upd = readTail(saved .. "VBMP_update.log", 16 * 1024)
         if upd then table.insert(out, { "update", upd }) end

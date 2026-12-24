@@ -18,7 +18,7 @@ local T = codec.T
 
 local M = {}
 
-M.MOD_BUILD = 10                 -- bump when the protocol or sync behaviour changes (2: 0.3.0, messages 12-26; 3: 0.6.0, STORY 27; 4: 0.7.0, REGION 28, TRAV 29; 5: 0.8.0, MISSION 30; 6: 0.9.0, PLAYER_GEAR 31, PLAYER_FIRE 32; 7: 0.10.0, LOG_REQ 33, LOG_CHUNK 34, backpack copied on join; 8: 0.11.0, BOSS_BAR 35; 9: 0.12.0, MISSION codes 3-5 for extractions; 10: 0.13.0, ABILITY 36)
+M.MOD_BUILD = 11                 -- bump when the protocol or sync behaviour changes (2: 0.3.0, messages 12-26; 3: 0.6.0, STORY 27; 4: 0.7.0, REGION 28, TRAV 29; 5: 0.8.0, MISSION 30; 6: 0.9.0, PLAYER_GEAR 31, PLAYER_FIRE 32; 7: 0.10.0, LOG_REQ 33, LOG_CHUNK 34, backpack copied on join; 8: 0.11.0, BOSS_BAR 35; 9: 0.12.0, MISSION codes 3-5 for extractions; 10: 0.13.0, ABILITY 36; 11: 0.14.0, RESYNC 37, ENEMY_ANIM 38, GAME_INFO 39, MISSION code 7)
 local SEND_RATE = 1 / 30
 local HELLO_EVERY = 1.0
 local HELLO_GIVE_UP = 30.0
@@ -28,9 +28,24 @@ local LEVEL_EVERY = 5.0
 local ACCEPT_SCAN_EVERY = 2.0
 local AWAY_LIMIT = 10.0     -- a client this long in another level than the host is brought back
 local PULL_QUIET = 90.0     -- ...but not within this long of a world send to it (loads take a while)
+local REJOIN_EVERY = 2.0
 local TIMEOUT = 45.0       -- level loads stall the game thread (and our loops) for many seconds
 local RECONNECT_WINDOW = 90.0   -- client: after the host timed out, keep asking this long before giving up
 local FRIEND_IMMEDIATE = 3
+local STATE_FRESH = 5.0         -- s without a STATE: the player is loading / in a menu, not standing there
+local SYNC_SETTLE = 1.0         -- s our world must be unchanged before we ask for its state
+local SYNC_AGAIN = 10.0         -- s between two RESYNCs for enemies we have no copy of ...
+local SYNC_AGAIN_MAX = 5        -- ... and how many per world
+
+-- World state (2026-12-24). Everything below happens in ONE world: a client that is still in its
+-- own world, or loading, neither sends nor takes it. When its copy of the host's world is ready it
+-- sends RESYNC and gets that world's state in one go (living enemies, breaks, completed missions,
+-- the boss bar, where the host is). Before that, what the host sent during the load was applied to
+-- the world the client was about to leave, and lost.
+local WORLD_KINDS = {}
+for _, k in ipairs({ "ENEMY_SPAWN", "ENEMY_STATE", "ENEMY_DESPAWN", "ENEMY_DEATH", "ENEMY_SHOT", "ENEMY_ANIM", "ENEMY_HIT",
+    "DST_BREAK", "DST_HIT", "RADIAL", "PLAYER_HIT", "INTERACT", "STORY", "REGION", "MISSION", "BOSS_BAR", "ABILITY",
+    "PLAYER_FIRE" }) do WORLD_KINDS[T[k]] = true end
 
 local function valid(o) return o ~= nil and o:IsValid() end
 local function str(v)
@@ -46,9 +61,15 @@ function M.new(opts)
         state = "starting",
         hostId = opts.hostId,
         peers = {},                     -- id -> { name, lastSeen, level, rtt }
+        dropped = {},                   -- host: id -> time of the last REJOIN to a client that timed out
         selfName = opts.name or "Player",
         error = nil,
+        synced = false,                 -- client: our world is the host's and has its state (RESYNC sent)
     }
+    local worldKey, worldKeyAt = nil, 0
+    local againAt, againN = 0, 0
+    local connectedAt = 0
+    local myPos = nil
     local timers = { send = 0, hello = 0, ping = 0, level = 0, scan = 0, hp = 0, hpForce = 0, cursor = 0, status = 0 }
     local started = nil
     local lastLevelSent = nil
@@ -85,6 +106,7 @@ function M.new(opts)
     local abilities = opts.abilities
     local bossbar = opts.bossbar
     local peerlogs = opts.peerlogs
+    local loadsBase = worldsync and worldsync.stats.loads or 0
     local lastDownFlag = 0
 
     -- HUD (hud.lua) is optional; every call is guarded so a UI error never breaks networking.
@@ -139,6 +161,7 @@ function M.new(opts)
     local function addPeer(id, name)
         local p = S.peers[id]
         if not p then
+            S.dropped[id] = nil
             p = { name = name, lastSeen = S.now }
             S.peers[id] = p
             log(string.format("peer joined: %s (%s)", tostring(name), tostring(id)))
@@ -158,6 +181,7 @@ function M.new(opts)
             H("notify", tostring(S.peers[id].name) .. " 离开了（" .. why .. "）")
         end
         S.peers[id] = nil
+        if S.mode == "host" and why == "timed out" then S.dropped[id] = 0 end
         dragItems[id] = nil
         puppets.remove(id)
         if avatars then pcall(avatars.remove, id) end
@@ -187,6 +211,87 @@ function M.new(opts)
     local function relay(sender, bytes, reliable)
         if S.mode ~= "host" then return end
         for id in pairs(S.peers) do if id ~= sender then sendRaw(id, bytes, reliable) end end
+    end
+
+    -- A player whose STATE stopped is loading or in a menu: no enemy may aim at where they were.
+    local function present(p)
+        return p.pos ~= nil and p.stateAt ~= nil and S.now - p.stateAt < STATE_FRESH
+            and (not lastLevelSent or p.level == lastLevelSent)
+    end
+
+    -- Our world was replaced (level change, reload, new run): drop everything that belonged to it.
+    local function onWorldChanged(key)
+        local first = worldKey == nil
+        worldKey, worldKeyAt = key, S.now
+        if first then return end
+        log("new world: " .. tostring(key))
+        S.synced = false
+        againN = 0
+        if enemies then
+            if S.mode == "host" then pcall(enemies.hostWorldChanged) else pcall(enemies.clientWorldChanged) end
+            if enemies.aggro then pcall(enemies.aggro.worldChanged) end
+        end
+        for _, m in ipairs({ destruction or false, regionsync or false, mission or false, bossbar or false, damagesync or false, abilities or false, downed or false, puppets, avatars or false }) do
+            if m and m.worldChanged then
+                local ok, err = pcall(m.worldChanged)
+                if not ok then log("worldChanged failed: " .. tostring(err)) end
+            end
+        end
+        if S.mode == "host" then
+            for _, p in pairs(S.peers) do p.synced, p.wantSync = false, nil end
+            -- clients reload into it a few seconds later, once the game has saved it (worldsync.lua)
+            if worldsync and next(S.peers) then worldResendAt = S.now + 3 end
+        end
+    end
+
+    -- Host: the state of this world, to one client whose copy of it is ready.
+    local function sendWorld(id, p)
+        p.wantSync, p.synced = nil, true
+        log(string.format("%s is in our world - sending its state", tostring(p.name)))
+        local function to(kind) return function(...) send(id, T[kind], true, ...) end end
+        local steps = {
+            { "traversal", traversal, to("TRAV") },
+            { "destruction", destruction, to("DST_BREAK") },
+            { "mission", mission, to("MISSION") },
+            { "bossbar", bossbar, to("BOSS_BAR") },
+            { "enemies", enemies, function(kind, reliable, ...) send(id, T[kind], reliable, ...) end },
+        }
+        for _, st in ipairs(steps) do
+            if st[2] then
+                local ok, err = pcall(st[2].hostSendAll, st[3])
+                if not ok then log("sync of " .. st[1] .. " failed: " .. tostring(err)) end
+            end
+        end
+        if regionsync and myPos then
+            send(id, T.REGION, true, regionsync.HOST_AT, myPos.X, myPos.Y, myPos.Z, myPos.X, myPos.Y, myPos.Z)
+        end
+    end
+
+    -- Client: ask for the world's state once we are in it.
+    local function askForWorld(now, localState)
+        if S.mode ~= "client" or S.state ~= "connected" or not localState then return end
+        local host = S.peers[S.hostId]
+        if not host or host.level ~= localState.level or now - worldKeyAt < SYNC_SETTLE then return end
+        if worldsync and worldsync.busy() then return end
+        if S.synced then
+            local id = enemies and now > againAt and againN < SYNC_AGAIN_MAX and enemies.clientMissing()
+            if not id then return end
+            againAt, againN = now + SYNC_AGAIN, againN + 1
+            log("no copy of enemy #" .. tostring(id) .. ", asking the host for the world state again")
+        elseif worldsync and worldsync.stats.loads == loadsBase and not S.reconnectedAt and now - connectedAt < 60 then
+            return                                  -- same level name, but still our own world
+        end
+        S.synced = true
+        send(S.hostId, T.RESYNC, true, localState.level)
+        log("our copy of the host's world is ready, asking for its state")
+    end
+
+    -- Both ways after a join: different game versions have different maps and classes.
+    local function sendGameInfo(to)
+        if opts.gameInfo then
+            local build, version = opts.gameInfo()
+            send(to, T.GAME_INFO, true, tostring(build or ""), tostring(version or ""))
+        end
     end
 
     local function knownPeer(sender)
@@ -293,6 +398,7 @@ function M.new(opts)
         if peerlogs then pcall(peerlogs.clear) end
         if bossbar then pcall(bossbar.clear) end
         if damagesync then pcall(damagesync.clear) end
+        if tr.flush then pcall(tr.flush) end          -- the BYEs above
         H("setStatus", nil)
         H("clear")
     end
@@ -303,7 +409,7 @@ function M.new(opts)
         timers.hp = timers.hp + dt
         timers.hpForce = timers.hpForce + dt
         if localState and type(localState.hp) == "number" and timers.hp >= 0.1 then
-            local downFlag = (downed and downed.downed) and 1 or 0
+            local downFlag = (downed and downed.isDown()) and 1 or 0
             local changed = lastHp == nil or math.abs(localState.hp - lastHp) >= 1 or downFlag ~= lastDownFlag
             if changed or timers.hpForce >= 2 then
                 timers.hp, timers.hpForce = 0, 0
@@ -354,7 +460,17 @@ function M.new(opts)
         if sender == tr.selfId then return end
         -- Any packet keeps a peer alive (a host in the main menu or a loading screen sends no STATE).
         local seen = S.peers[sender]
-        if seen then seen.lastSeen = S.now end
+        if seen then seen.lastSeen = S.now
+        elseif S.mode == "host" and S.dropped[sender] and kind ~= T.HELLO and S.now - S.dropped[sender] > REJOIN_EVERY then
+            -- Its game stood still longer than TIMEOUT and goes on now, not knowing it was dropped: it
+            -- would play on alone until our silence times out over there too.
+            S.dropped[sender] = S.now
+            send(sender, T.REJOIN, true)
+        end
+        if WORLD_KINDS[kind] and S.mode ~= "loopback" then
+            if S.mode == "client" and not S.synced then return end
+            if S.mode == "host" and not (seen and seen.synced) then return end
+        end
 
         if kind == T.HELLO and S.mode == "host" then
             if a ~= M.MOD_BUILD then
@@ -370,15 +486,12 @@ function M.new(opts)
             if isNew and opts.onPeerJoined then pcall(opts.onPeerJoined, sender) end
             if isNew and peerlogs then send(sender, T.LOG_REQ, true, 1) end
             if lastLevelSent then send(sender, T.LEVEL, true, lastLevelSent) end
-            if enemies then
-                pcall(enemies.hostSendAll, function(kind, reliable, ...) send(sender, T[kind], reliable, ...) end)
-            end
-            if destruction then
-                pcall(destruction.hostSendAll, function(n, x, y, z) send(sender, T.DST_BREAK, true, n, x, y, z) end)
-            end
+            sendGameInfo(sender)
             if traversal then
                 pcall(traversal.hostSendAll, function(x, y, z, pkg) send(sender, T.TRAV, true, x, y, z, pkg) end)
             end
+            -- the rest of the world's state follows its RESYNC
+            S.peers[sender].synced = false
             -- The client repeats HELLO every second until WELCOME arrives, so over Steam two or three
             -- HELLOs come in: the save went out (and was loaded) twice (2026-11-13). Once per 30 s.
             local jp = S.peers[sender]
@@ -397,6 +510,9 @@ function M.new(opts)
                 if S.reconnectUntil then
                     S.reconnectUntil = nil
                     S.reconnectedAt = S.now
+                    -- what died or broke while we were away: start over from the host's state
+                    S.synced = false
+                    if enemies then pcall(enemies.clientWorldChanged, true) end
                     log("reconnected to the host")
                     H("notify", "已重新连上房主", nil, 5)
                 elseif not S.everConnected then
@@ -405,6 +521,8 @@ function M.new(opts)
                     if opts.onConnected then pcall(opts.onConnected) end
                 end
                 S.everConnected = true
+                connectedAt = S.now
+                sendGameInfo(sender)
                 if peerlogs then send(sender, T.LOG_REQ, true, 1) end
             end
             S.state = "connected"
@@ -421,7 +539,7 @@ function M.new(opts)
         elseif kind == T.STATE then
             local p = S.peers[sender] or (S.mode == "client" and addPeer(sender, nil)) or nil
             if not p then return end
-            p.lastSeen = S.now
+            p.lastSeen, p.stateAt = S.now, S.now
             p.pos = { X = b, Y = c, Z = d }          -- enemies.lua picks shot targets from these
             puppets.push(sender, S.now, b, c, d, e, f)
             if S.mode == "host" then
@@ -453,7 +571,10 @@ function M.new(opts)
             if not knownPeer(sender) then return end
             H("setTeammate", sender, { hp = a, maxHp = b, downed = ((c or 0) & 1) ~= 0 })
             local pp = S.peers[sender]
-            if pp then pp.downed = ((c or 0) & 1) ~= 0 end
+            if pp then
+                pp.downed = ((c or 0) & 1) ~= 0
+                puppets.setDowned(sender, pp.downed)
+            end
             relay(sender, bytes, false)
         elseif kind == T.CURSOR then
             if not knownPeer(sender) then return end
@@ -467,12 +588,13 @@ function M.new(opts)
             dragItems[sender] = a
             relay(sender, bytes, true)
         elseif kind == T.ENEMY_SPAWN or kind == T.ENEMY_STATE or kind == T.ENEMY_DESPAWN or kind == T.ENEMY_DEATH
-            or kind == T.ENEMY_SHOT then
+            or kind == T.ENEMY_SHOT or kind == T.ENEMY_ANIM then
             if S.mode ~= "client" or sender ~= S.hostId or not enemies then return end
             if kind == T.ENEMY_SPAWN then enemies.clientOnSpawn(a, b, c, d, e, f)
             elseif kind == T.ENEMY_STATE then enemies.clientOnState(S.now, a, b, c, d, e, f, g)
             elseif kind == T.ENEMY_DEATH then enemies.clientOnDeath(a)
             elseif kind == T.ENEMY_SHOT then enemies.clientOnShot(a, b, c, d, e, f, g)
+            elseif kind == T.ENEMY_ANIM then enemies.clientOnAnim(a, b, c, d, e, f)
             else enemies.clientOnDespawn(a) end
         elseif kind == T.ENEMY_HIT then
             -- client hit intent: the host applies it through the game's own damage path
@@ -527,7 +649,10 @@ function M.new(opts)
             if worldsync and S.mode == "client" and sender == S.hostId then
                 -- After a reconnect the host sends its save again (we are new to it). If we never
                 -- left its level, loading it would only throw us back to the saved spot: skip it.
-                if S.reconnectedAt and S.now - S.reconnectedAt < 15 and S.hostLevelAtDrop and S.hostLevelAtDrop == lastLevelSent then
+                -- (its LEVEL came just before: it may have moved on while we were gone)
+                local hp = S.peers[sender]
+                if S.reconnectedAt and S.now - S.reconnectedAt < 15 and S.hostLevelAtDrop and S.hostLevelAtDrop == lastLevelSent
+                    and hp and hp.level == lastLevelSent then
                     if c == 0 then log("reconnect: still in the host's level, its save is not loaded again") end
                     return
                 end
@@ -538,7 +663,9 @@ function M.new(opts)
             if S.mode == "host" and knownPeer(sender) then destruction.onRemote(a, b, c, d, sender)
             elseif S.mode == "client" and sender == S.hostId then destruction.onRemote(a, b, c, d, nil) end
         elseif kind == T.PING then
-            send(sender, T.PONG, false, a)
+            -- known players only: a client the host had dropped kept getting PONGs, so it never
+            -- noticed and played on alone for good (dual test 2026-12-24; 0.13.0 and earlier)
+            if knownPeer(sender) then send(sender, T.PONG, false, a) end
         elseif kind == T.PONG then
             local p = S.peers[sender]
             if p then
@@ -555,20 +682,47 @@ function M.new(opts)
                 local p = S.peers[sender]
                 pcall(peerlogs.onChunk, p and p.name or tostring(sender), a, b, c, d)
             end
+        elseif kind == T.RESYNC then
+            local p = S.peers[sender]
+            if S.mode == "host" and p then
+                p.level, p.wantSync = a, true
+                puppets.setLevel(sender, a)
+            end
+        elseif kind == T.GAME_INFO then
+            local build, version = "", ""
+            if opts.gameInfo then build, version = opts.gameInfo() end
+            local p = S.peers[sender]
+            log(string.format("%s: game build %s, VBMP %s (ours: %s, %s)", tostring(p and p.name or sender), a, b, tostring(build), tostring(version)))
+            if a ~= "" and build and build ~= "" and a ~= build then
+                H("notify", "你和队友的游戏版本不一样（" .. tostring(build) .. " / " .. a .. "）。两边都在 Steam 更新到最新版再玩，否则敌人和建筑可能对不上", nil, 15)
+            end
+        elseif kind == T.REJOIN then
+            if S.mode == "client" and sender == S.hostId and S.state == "connected" and seen then
+                log("the host dropped us meanwhile")
+                dropPeer(sender, "timed out")
+            end
         elseif kind == T.BYE then
             dropPeer(sender, "said bye")
         end
     end
 
     -- local: { x, y, z, yaw, pitch, level } or nil when there is no player (menus, loading)
-    function S.update(now, dt, localState)
+    local function step(now, dt, localState)
         S.now = now
+        if localState then
+            myPos = { X = localState.x, Y = localState.y, Z = localState.z }
+            local key = localState.world or localState.level
+            if key ~= worldKey then onWorldChanged(key) end
+        end
         if tr.advance then tr.advance(dt) end
         tr.poll(onPacket)
 
         if S.state == "failed" or S.state == "stopped" then return end
         if bossbar then
-            local ok, err = pcall(bossbar.tick, dt, function(...) for id in pairs(S.peers) do send(id, T.BOSS_BAR, true, ...) end end)
+            if downed and downed.isDead and downed.isDead() then pcall(bossbar.playerDied) end
+            local ok, err = pcall(bossbar.tick, dt, function(...)
+                for id, p in pairs(S.peers) do if p.synced then send(id, T.BOSS_BAR, true, ...) end end
+            end)
             if not ok then log("bossbar tick failed: " .. tostring(err)) end
         end
         if peerlogs then
@@ -588,9 +742,6 @@ function M.new(opts)
         end
 
         if localState and localState.level ~= lastLevelSent then
-            -- Host moved from one level to another: clients follow by reloading the new save,
-            -- a few seconds later so the game has saved the new level itself (worldsync.lua).
-            if S.mode == "host" and worldsync and lastLevelSent then worldResendAt = now + 3 end
             lastLevelSent = localState.level
             timers.level = LEVEL_EVERY      -- send right away
         end
@@ -633,6 +784,13 @@ function M.new(opts)
             end
         end
 
+        askForWorld(now, localState)
+        if S.mode == "host" and localState and not worldResendAt then
+            for id, p in pairs(S.peers) do
+                if p.wantSync and p.level == lastLevelSent then sendWorld(id, p) end
+            end
+        end
+
         if S.mode == "client" and S.state == "connecting" then
             timers.hello = timers.hello + dt
             if timers.hello >= HELLO_EVERY then
@@ -662,8 +820,12 @@ function M.new(opts)
             end
         end
 
-        local targets = {}
-        for id in pairs(S.peers) do table.insert(targets, id) end
+        -- targets: everyone; ready: those in the same world as us (host only, see WORLD_KINDS)
+        local targets, ready = {}, {}
+        for id, p in pairs(S.peers) do
+            table.insert(targets, id)
+            if p.synced then table.insert(ready, id) end
+        end
 
         timers.send = timers.send + dt
         if localState and timers.send >= SEND_RATE then
@@ -680,13 +842,13 @@ function M.new(opts)
             -- Runs with no peers too, so stand-ins of players who left are removed.
             local remote = {}
             for id, p in pairs(S.peers) do
-                if p.pos and (not lastLevelSent or p.level == lastLevelSent) then
+                if p.synced and present(p) then
                     table.insert(remote, { id = id, pos = p.pos })
                 end
             end
             local ok, err = pcall(enemies.hostTick, dt, function(kind, reliable, ...)
                 local bytes = codec.encode(T[kind], tr.selfId, ...)
-                for _, id in ipairs(targets) do sendRaw(id, bytes, reliable) end
+                for _, id in ipairs(ready) do sendRaw(id, bytes, reliable) end
             end, {
                 remote = remote,
                 peers = #targets,
@@ -697,19 +859,19 @@ function M.new(opts)
         if destruction and (S.mode == "host" or (S.mode == "client" and S.hostId)) then
             local ok, err = pcall(destruction.tick, dt, function(n, x, y, z, except)
                 if S.mode == "host" then
-                    for _, id in ipairs(targets) do
+                    for _, id in ipairs(ready) do
                         if id ~= except then send(id, T.DST_BREAK, true, n, x, y, z) end
                     end
                 else
                     send(S.hostId, T.DST_BREAK, true, n, x, y, z)
                 end
-            end, lastLevelSent)
+            end)
             if not ok then log("destruction tick failed: " .. tostring(err)) end
         end
         if interact and (S.mode == "host" or (S.mode == "client" and S.hostId)) then
             local ok, err = pcall(interact.tick, dt, function(cls, x, y, z, hold, except)
                 if S.mode == "host" then
-                    for _, id in ipairs(targets) do if id ~= except then send(id, T.INTERACT, true, cls, x, y, z, hold) end end
+                    for _, id in ipairs(ready) do if id ~= except then send(id, T.INTERACT, true, cls, x, y, z, hold) end end
                 else
                     send(S.hostId, T.INTERACT, true, cls, x, y, z, hold)
                 end
@@ -719,7 +881,7 @@ function M.new(opts)
         if storysync and (S.mode == "host" or (S.mode == "client" and S.hostId)) then
             local ok, err = pcall(storysync.tick, dt, function(cls, x, y, z, code, except)
                 if S.mode == "host" then
-                    for _, id in ipairs(targets) do if id ~= except then send(id, T.STORY, true, cls, x, y, z, code) end end
+                    for _, id in ipairs(ready) do if id ~= except then send(id, T.STORY, true, cls, x, y, z, code) end end
                 else
                     send(S.hostId, T.STORY, true, cls, x, y, z, code)
                 end
@@ -729,7 +891,7 @@ function M.new(opts)
         if regionsync and (S.mode == "host" or (S.mode == "client" and S.hostId)) then
             local ok, err = pcall(regionsync.tick, dt, function(cls, x, y, z, px, py, pz, except)
                 if S.mode == "host" then
-                    for _, id in ipairs(targets) do if id ~= except then send(id, T.REGION, true, cls, x, y, z, px, py, pz) end end
+                    for _, id in ipairs(ready) do if id ~= except then send(id, T.REGION, true, cls, x, y, z, px, py, pz) end end
                 else
                     send(S.hostId, T.REGION, true, cls, x, y, z, px, py, pz)
                 end
@@ -739,7 +901,7 @@ function M.new(opts)
         if mission and (S.mode == "host" or (S.mode == "client" and S.hostId)) then
             local ok, err = pcall(mission.tick, dt, function(cls, x, y, z, code, except)
                 if S.mode == "host" then
-                    for _, id in ipairs(targets) do if id ~= except then send(id, T.MISSION, true, cls, x, y, z, code) end end
+                    for _, id in ipairs(ready) do if id ~= except then send(id, T.MISSION, true, cls, x, y, z, code) end end
                 else
                     send(S.hostId, T.MISSION, true, cls, x, y, z, code)
                 end
@@ -777,7 +939,7 @@ function M.new(opts)
         if damagesync and (S.mode == "host" or (S.mode == "client" and S.hostId)) then
             local near = {}
             for id, p in pairs(S.peers) do
-                if p.pos and (not lastLevelSent or p.level == lastLevelSent) then table.insert(near, { id = id, pos = p.pos }) end
+                if present(p) and (S.mode == "client" or p.synced) then table.insert(near, { id = id, pos = p.pos }) end
             end
             local ok, err = pcall(damagesync.tick, {
                 remote = near,
@@ -822,6 +984,13 @@ function M.new(opts)
         end
     end
 
+    -- Everything sent during a step goes out in one write (transport.lua), whichever way it ends.
+    function S.update(now, dt, localState)
+        local ok, err = pcall(step, now, dt, localState)
+        if tr.flush then tr.flush() end
+        if not ok then error(err, 0) end
+    end
+
     function S.describe()
         local lines = {}
         local label = ({ host = "房主", client = "客户端", loopback = "本机回环" })[S.mode] or S.mode
@@ -837,7 +1006,7 @@ function M.new(opts)
             table.insert(lines, string.format("敌人：%d　（生成 %d　移除 %d　删除本地 %d）",
                 enemies.count(), es.spawned, es.removed, es.killedLocal) ..
                 string.format("　命中 发%d 收%d　子弹 转%d 放%d", es.hitsSent or 0, es.hitsApplied or 0,
-                    es.shotsSent or 0, es.shotsReplayed or 0) ..
+                    es.shotsSent or 0, es.shotsReplayed or 0) .. string.format("　动作 %d", es.anims or 0) ..
                 ((S.mode == "host") and string.format("　加强 血%d 额外%d", es.scaled or 0, es.extras or 0) or ""))
             if enemies.role == "host" and enemies.aggro then
                 local n, toPeers = enemies.aggro.count()
@@ -848,8 +1017,8 @@ function M.new(opts)
         end
         if destruction and destruction.role then
             local ds = destruction.stats
-            table.insert(lines, string.format("破坏：发 %d　收 %d　应用 %d　已破 %d　转发 %d　找不到 %d　等待 %d",
-                ds.sent, ds.received, ds.applied, ds.already, ds.relayed, ds.missing, #destruction.inbox))
+            table.insert(lines, string.format("破坏：发 %d　收 %d　应用 %d　已破 %d　转发 %d　等待 %d　查找最长 %.0f ms",
+                ds.sent, ds.received, ds.applied, ds.already, ds.relayed, destruction.waiting(), ds.scanMs))
         end
         if avatars and avatars.role then
             local vs = avatars.stats

@@ -87,9 +87,10 @@
 | LEVEL | 任意 | 持久关卡名 | 可靠，变化时立刻发 + 每 5 秒重发 |
 | PING/PONG | 任意 | 时钟 | 不可靠，每 2 秒，用于测延迟 |
 | BYE | 任意 | — | 可靠 |
+| REJOIN 40 | 房主 → 被踢掉但还在发包的客户端 | — | 可靠（最多每 2 秒一次）；客户端立刻重新发 HELLO |
 
 - 星形拓扑：客户端只和房主通信；房主把客户端的 STATE/LEVEL 原样转发给其他客户端（包头里保留原发送者）
-- 10 秒没收到某人的包就当作掉线
+- 45 秒没收到某人的包就当作掉线（读图会卡好几秒）；5 秒没有位置就不算在场（敌人不瞄准、模型隐藏）。客户端掉线后自动重连 90 秒
 - 远端玩家：`puppets.lua`，按本地接收时间戳缓存，延后 120 ms 插值显示；不在同一关卡就隐藏；名字牌朝向本地相机
 - 房主那边的傀儡额外带 `WorldPartitionStreamingSourceComponent`（保持远端玩家周围的关卡加载）和导航生成器（`NavigationSystemV1.RegisterNavigationInvoker`）
 
@@ -97,9 +98,9 @@
 
 - 热键：Ctrl+Shift+H 开房 / J 加入 / L 离开 / G 本机回环
 - VBTools 背包面板的"联机"区：两个 mod 的 Lua 状态互相独立，所以 VBMP 每秒把状态写进 `Saved\VBMP_status.txt`，并读取 `Saved\VBMP_cmd.txt` 里的命令
-- 每次开房或加入前，自动把存档备份到 `Saved\VBMP_backup_<模式>_<时间>.sav`
+- 真正连上时自动把存档备份到 `Saved\VBMP_backup_<模式>_<时间>.sav`（最多 20 份，内容没变就不重复备份）
 
-## 已知限制（Phase 2）
+## 当时的限制（Phase 2，只作历史记录，现在的情况见 `docs/status.md`）
 
 - 只同步位置；世界、敌人、破坏、战斗还是各自独立的
 - 傀儡没有动画（小白人保持 A 字姿势滑行）

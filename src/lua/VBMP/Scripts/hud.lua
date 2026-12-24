@@ -66,7 +66,8 @@ local LAYER_Z = 900
 
 local BAR_WIDTH = 220
 local TAG_HEAD_OFFSET = 100       -- cm above the reported (actor) location
-local TAG_EDGE = 48               -- off-screen tags stick this far inside the screen edge
+local TAG_EDGE_X = 170            -- off-screen tags stick this far inside the screen's sides (half a long tag)
+local TAG_TOP, TAG_BOTTOM = 0.14, 0.72   -- ... and between these shares of its height
 local TOAST_MAX = 5
 local TOAST_SECONDS = 5
 local CURSOR_LERP = 0.5
@@ -519,8 +520,9 @@ local function updateTags()
             if visible then
                 if not inside then
                     if not onScreen then x, y = scr.w - x, scr.h end    -- behind the camera: mirror
-                    x = clamp(x, TAG_EDGE, scr.w - TAG_EDGE)
-                    y = clamp(y, TAG_EDGE, scr.h - TAG_EDGE)
+                    -- x is the middle of the tag; the bottom corners hold the game's own HUD
+                    x = clamp(x, TAG_EDGE_X, scr.w - TAG_EDGE_X)
+                    y = clamp(y, scr.h * TAG_TOP, scr.h * TAG_BOTTOM)
                 end
                 local label = m.name or "?"
                 local color = m.color

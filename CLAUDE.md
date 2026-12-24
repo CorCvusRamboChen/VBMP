@@ -1,6 +1,6 @@
 # VBMP — VOID/BREAKER Multiplayer
 
-为单机 FPS roguelite《VOID/BREAKER》（Stubby Games / Playstack）制作的 2–4 人合作联机 mod，最终在 GitHub 开源。
+为单机 FPS roguelite《VOID/BREAKER》（Stubby Games / Playstack）制作的合作联机 mod（现在是 **2 人**：Steam 辅助进程只接一个队友；协议和各模块按多人写），最终在 GitHub 开源。
 用户负责测试、决策和验收；Claude 负责调查、设计和实现。
 
 ## 当前阶段
@@ -64,8 +64,16 @@
 - 队友的替身是 `CH_LimaCharacter_C`，会触发房主世界里所有"玩家走进来"的东西；现在替身关掉了重叠事件（`aggro.lua`）
 - **游戏更新后第一次启动要编译着色器**，主菜单可能十几分钟才出来（2026-11-05 build 26439385：约 12 分钟），VBDev 在这期间不响应
 - **数组和资源对象**（2026-12-16，`research/phase4-10-abilities-body.md`）：函数返回的引擎数组（如 `GetAllSocketNames()`）不能用 `ipairs`，会停不下来、把游戏内存吃到几十 GB，要用 `arr:ForEach(function(i, e) ... e:get() end)`；不要把资源对象（动画、材质）缓存在 Lua 表里跨越换关，引擎会回收它们、留下悬空指针（客户端死锁），每次按路径 `StaticFindObject` 重新找；`PlayAnimation` 不要在 `ReceiveTick` hook 里第一次调用（会新建动画实例，客户端崩溃）。手雷 / 技能物体的爆炸伤害 causer 是本地玩家角色，与谁扔的无关，复制品只能按位置识别
+- **玩家的死亡规则**（2026-12-24，`research/phase5-01-maturity.md` 1.7）：致命一击只把血降到 0 并设 `IsOneHit?`；带着这个标记再挨一下就死，**不经过** `DealDamageToPlayer`，`Debug_GodMode` 也挡不住。要保护玩家就清掉标记、血量设 1，并关 `bCanBeDamaged`。测试时保护玩家用 `bCanBeDamaged = false`，不要用 `Debug_GodMode`（倒地模块在用）
+- **boss**：`Stage` 是倒数的（2 → 1 → 0），每个阶段结束血量都 ≤ 0；死亡只看 `Alive?`。boss 场地打完是 `BossDefeated` → `OpenHatchAndSave`，从不调用 `StrongholdCompleted`、不设 `Completed?`。过场动画会往关卡和敌人池里放没有控制器、没有碰撞的假 boss
+- **存档落盘是异步的**：`MasterSave()` / `SaveGameData(false)` 返回后约 0.2 秒文件才更新，要等文件内容变了再读
+- **同名关卡重开**：死亡界面"继续"载入的还是同一个关卡名；判断世界换没换用 `localState.world`（`main.lua` 的 `worldGen`）
+- **读已销毁的 Actor 的组件会卡死游戏**（2026-12-24，读刚销毁的 `SkeletalMeshActor` 的网格资源）：`FindAllOf` 在垃圾回收（约 60 秒一次）前仍会返回它们，`IsValid` 也为真。对它们调用函数什么都不执行，位置返回 (0,0,0)、`IsActorBeingDestroyed()` 返回 false，所以不能靠后者判断；位置正好是原点就当它已经没了，不要再读它的组件
+- **读不存在的属性不报错**：`a.ProjectileMovement.Velocity.X` 在没有这个组件时返回 `TrivialObject`，`pcall` 抓不到，要用 `type(v) == "number"` 判断
 - **撤离任务**（2026-11-13，`research/phase4-09-extraction.md`）：`PlayerInZone` 每调用一次多一个上传计时器（不是幂等的）；任务失败时也会调用 `StrongholdCompleted`，`Failed?` 在之后才设上，所以判断成败要延后再看；客户端删掉撤离任务刚刷出的敌人会崩，要先 `StopSpawner`；用 `K2_SetActorLocation` 传送不一定触发区域进出的重叠事件，判断在不在区域里用距离；同一个世界里手动生成第二套撤离任务会关联不上，测试要重启
 - **队友化身**（2026-11-12，`research/phase4-08-avatars.md`）：每个 `CH_LimaCharacter_C` 都会建自己的可见 HUD（`PlayerIcons`、`MissionHUD`），盖在本地 HUD 上，生成的化身 / 替身要折叠它们。武器子 Actor 的 `GetOwner()` 为空，判断"是不是我的枪"要和 `CurrentlyEquipedWeapon` 比地址。注入开火用 `IA_Shoot`（`IA_Fire` 不开枪），hook 每颗子弹用 `BP_Weapon_Base_C:FireProjectile`
+- **双开自测（推荐）**：`.\tools\dualtest-start.ps1 -SaveSlot <名字> -Join`（约 40 秒，先备份存档再部署、启动两个游戏并加入）；`tools/gx.sh [-l N] A x.lua B '代码'` 在两个游戏里跑 Lua（1.5–3 秒，每次每边只能一段）；`tools/remote/freeze.ps1` 冻结一边模拟断线（超时 45 秒）；`tools/remote/dual_stop.ps1 -Restore <存档槽>` 只关自己启动的游戏并恢复存档
+- **离线测试**：`tools/ci/test_{codec,session,transport}.lua`（CI 也跑），改会话 / 协议前后都要跑
 - **自测**：`tools/selftest-start.ps1` 启动游戏并点"继续"（从不点"新游戏"），`tools/dev.ps1` 在游戏里执行 Lua 和截图（需要启用 VBDev）。测试前先存档槽，测完恢复。**不要从 ssh 直接运行 `steam.exe`**，游戏要通过 `launch_game.ps1`（一次性计划任务）在用户桌面里启动
 
 ## 目录

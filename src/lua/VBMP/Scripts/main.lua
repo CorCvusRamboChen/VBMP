@@ -30,6 +30,16 @@ local LOOPBACK_DELAY = 2.0
 local slot = nil
 
 -- UE4SS.log is truncated on every launch; VB_mods.log keeps all VB mods' lines across restarts.
+-- Over 2 MB it becomes VB_mods.old.log at the next start.
+do
+    local f = io.open(MODS_LOG, "rb")
+    local size = f and f:seek("end") or 0
+    if f then f:close() end
+    if size > 2 * 1024 * 1024 then
+        os.remove(SAVED .. "VB_mods.old.log")
+        os.rename(MODS_LOG, SAVED .. "VB_mods.old.log")
+    end
+end
 local function log(msg)
     local tag = slot and ("[VBMP " .. slot .. "] ") or "[VBMP] "
     print(tag .. msg .. "\n")
@@ -80,10 +90,12 @@ end
 -- negative and a client stopped sending (world-sync dual test 2026-11-05). Only forward steps
 -- are accumulated.
 local clock, lastRaw = 0, nil
+local worldGen = 0           -- counts those jumps back: tells a reload of the same level apart
 local function monoTime()
     local raw = realTime()
     if not raw then return nil end
     if lastRaw and raw > lastRaw then clock = clock + math.min(raw - lastRaw, 0.5) end
+    if lastRaw and raw < lastRaw - 0.5 then worldGen = worldGen + 1 end
     lastRaw = raw
     return clock
 end
@@ -110,8 +122,12 @@ local function localState()
         local ok, cr = pcall(function() return pc:GetControlRotation() end)
         if ok and cr then pitch = cr.Pitch end
     end
-    local level = nil
-    pcall(function() level = player:GetWorld():GetFName():ToString() end)
+    local level, world = nil, nil
+    pcall(function()
+        local w = player:GetWorld()
+        level = w:GetFName():ToString()
+        world = string.format("%s#%d@%x", level, worldGen, w:GetAddress())
+    end)
     -- In this mod's Lua state `player.Health` came back as a function value (self-test
     -- 2026-11-04; the same read is a number from another mod's state), so use the game's own
     -- getter CH_LimaCharacter_C.GetPlayerHealth(out CurrentHealth, out MaxHealth) and accept
@@ -123,7 +139,7 @@ local function localState()
         if type(o.CurrentHealth) == "number" then hp = o.CurrentHealth end
         if type(o.MaxHealth) == "number" then maxHp = o.MaxHealth end
     end)
-    return { x = loc.X, y = loc.Y, z = loc.Z, yaw = rot.Yaw, pitch = pitch, level = level, hp = hp, maxHp = maxHp }
+    return { x = loc.X, y = loc.Y, z = loc.Z, yaw = rot.Yaw, pitch = pitch, level = level, world = world, hp = hp, maxHp = maxHp }
 end
 
 ---------------------------------------------------------------------------------------------
@@ -168,6 +184,8 @@ local bossbar = require("bossbar").new(log, { playerController = aggroLib.localC
 -- Teammates' grenades and ability actors, copied without damage (abilities.lua).
 local abilities = require("abilities").new(log)
 damagesync.isCopyDamage = abilities.isCopyDamage
+damagesync.isReplayedBoss = enemies.isReplayedBoss
+worldsync.onProblem = function(text) hud.notify(text, nil, 15) end
 local session = nil
 local lastNow = nil
 
@@ -244,6 +262,24 @@ local function installedVersion()
     local v = (f:read("a") or ""):match("[%w%.%-]+")
     f:close()
     return v
+end
+
+-- Steam build id of the installed game (appmanifest_2615540.acf, five folders above Win64).
+local gameBuildId = nil
+local function gameBuild()
+    if gameBuildId then return gameBuildId end
+    gameBuildId = ""
+    local script = helperScript()
+    local base = script and script:match("^(.*)[\\/]ue4ss[\\/]Mods[\\/]")
+    for _, d in ipairs({ base or "", "." }) do
+        local f = d ~= "" and io.open(d .. "\\..\\..\\..\\..\\..\\appmanifest_2615540.acf", "r")
+        if f then
+            gameBuildId = (f:read("a") or ""):match('"buildid"%s+"(%d+)"') or ""
+            f:close()
+            if gameBuildId ~= "" then break end
+        end
+    end
+    return gameBuildId
 end
 
 local function startUpdateCheck()
@@ -336,13 +372,13 @@ local function pollSteamHelper()
 end
 
 local function stopSession()
-    stopSteamHelper()
     pcall(coopfixes.setActive, false)
     if session then
         if session.mode == "client" then pcall(saveguard.clientStopped) end
         pcall(session.stop)
         log("session stopped")
     end
+    stopSteamHelper()              -- after our BYE is in the link file
     session = nil
     puppets.clear()
 end
@@ -427,6 +463,7 @@ local function startSession(mode, hostId, via, steamHost)
                 saveguard.clientStarted()
             end
         end,
+        gameInfo = function() return gameBuild(), installedVersion() or "" end,
         onPeerJoined = function()
             if mode == "host" and not backedUp then backedUp = true; pcall(backupSave, mode) end
         end,
@@ -663,12 +700,19 @@ local function renderStep()
     end
 end
 
-local errors = 0
+-- First 5 errors per label, then one line a minute with the count (it used to go silent after 10
+-- in total, so a loop that started failing late in a run left no trace).
+local errors = {}
 local function guarded(label, fn)
     local ok, err = pcall(fn)
     if not ok then
-        errors = errors + 1
-        if errors <= 10 then log(label .. " error: " .. tostring(err)) end
+        local e = errors[label] or { n = 0, at = 0 }
+        errors[label] = e
+        e.n = e.n + 1
+        if e.n <= 5 or os.time() - e.at >= 60 then
+            e.at = os.time()
+            log(string.format("%s error (%d so far): %s", label, e.n, tostring(err)))
+        end
     end
 end
 
@@ -751,6 +795,10 @@ local function selfTest()
         { T.ABILITY, "ImpactGrenade", -919.5, -199294.25, 5877, 0, 21.25, 0, 2702.5, 0, 1054.75 },
         { T.LOG_CHUNK, "steam", 70000, 30000, "12:00:01  Steam 已初始化\n" },
         { T.PLAYER_HIT, 20 },
+        { T.RESYNC, "LV_P_MainLevel_B04" },
+        { T.ENEMY_ANIM, 7, 1, 1.25, 0.5, "/Game/ProjectLima/Anim/AM_Mutt_Attack_Primary_Start.AM_Mutt_Attack_Primary_Start", "None" },
+        { T.GAME_INFO, "26948067", "0.14.0" },
+        { T.REJOIN },
         { T.DST_BREAK, "BP_DST_M25_4x4_Floor_C_UAID_D8BBC116F90D4F7102_c290eee8a16c5ac0_1466998180", -1192.5, -196694.5, 7165.75 },
     }
     local sender = 76561197960265729

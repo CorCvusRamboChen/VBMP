@@ -21,10 +21,10 @@ An unofficial two-player co-op mod for VOID/BREAKER, built on UE4SS Lua. Not aff
 ## 现在同步了什么
 
 - **队友**：身体（游侠模型套冰蓝发光，有走、跑、跳、落、开火动画）、开火的子弹、手雷和技能（复制品，不重复造成伤害）
-- **战斗**：敌人（房主计算，按人数加强，分别盯人）、子弹和伤害、倒地和复活、时停、敌人掉落（每人一份）
+- **战斗**：敌人（房主计算，按人数加强，分别盯人，攻击动作同步）、子弹和伤害、倒地和复活、时停、敌人掉落（每人一份）
 - **世界**：场景破坏、宝箱 / 开关 / 拉杆 / 方尖碑、剧情和对话、区域推进、区域之间的地形、换关
 - **任务**：据点、刷波、小 boss、boss 竞技场和 boss 血条、撤离任务（插数据块、上传区、成功和失败）
-- **连接**：Steam P2P；房主没有回应时客户端自动重连 90 秒；连上后自动互换日志
+- **连接**：Steam P2P；房主没有回应时客户端自动重连 90 秒，重连或换关后自动补齐世界状态；连上后自动互换日志
 
 出问题先看 [docs/troubleshooting.md](docs/troubleshooting.md)。完整的问题清单和状态见 [docs/coop-issues.md](docs/coop-issues.md)、[docs/status.md](docs/status.md)；和成熟联机 mod 的对照见 [docs/review-2026-12.md](docs/review-2026-12.md)。
 

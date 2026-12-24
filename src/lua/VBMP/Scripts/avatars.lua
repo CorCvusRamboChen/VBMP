@@ -292,6 +292,12 @@ function M.new(log, opts)
         V.peers[id] = nil
     end
 
+    -- New world: see puppets.lua.
+    function V.worldChanged()
+        for _, v in pairs(V.peers) do v.actor, v.gearOn = nil, nil end
+        V.shotsOut, V.shotsIn, V.myGear = {}, {}, nil
+    end
+
     function V.clear()
         for id in pairs(V.peers) do V.remove(id) end
         V.role, V.shotsOut, V.shotsIn, V.myGear = nil, {}, {}, nil

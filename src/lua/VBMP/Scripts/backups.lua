@@ -58,10 +58,14 @@ end
 function M.make(kind, log)
     local data = readFile(M.REAL)
     if not data then return nil end
+    -- The save has not changed since the newest backup: that one will do. (Every try to join made a
+    -- copy, and an evening of joining pushed all older backups out of the KEEP newest.)
+    local list = readIndex()
+    local last = list[#list]
+    if last and readFile(last.file) == data then return last.file end
     local stamp = os.date("%Y%m%d-%H%M%S")
     local file = SAVED .. "VBMP_backup_" .. kind .. "_" .. stamp .. ".sav"
     if not writeFile(file, data) then return nil end
-    local list = readIndex()
     table.insert(list, { file = file, kind = kind, time = os.date("%m-%d %H:%M") })
     while #list > KEEP do
         os.remove(table.remove(list, 1).file)

@@ -7,7 +7,7 @@
 --   * GI_LimaGameInstance_C.SlotName picks the slot; at the main menu, SlotName = X,
 --     LoadGameData(false), then the Continue button loads world X.
 --
--- Host: on a client's HELLO it saves (GI.SaveGameData(false)) and sends that slot file in
+-- Host: on a client's HELLO it saves (GI.MasterSave, SaveGameData(false)) and sends that slot file in
 -- WORLD_SAVE chunks. Client: writes the bytes to the client slot (VBMP_client.sav - saveguard.lua
 -- keeps the client on that slot), goes to the main menu and presses Continue.
 -- v2: the client keeps its own character (weapons, mods, inventory, upgrades, currency): only the
@@ -22,6 +22,8 @@ local CHUNK = 30000          -- localfile frames are "<s2" (max 65535 bytes)
 local MENU = "/Game/ProjectLima/Levels/Menu/LV_LimaMainMenu"
 local CONTINUE = "BndEvt__WBP_PlayMenu_BTN_Continue_K2Node_ComponentBoundEvent_4_CommonButtonBaseClicked__DelegateSignature"
 local STEP_TIMEOUT = 90
+local SAVE_WAIT = 2.0        -- s to wait for the game to write its save file
+local SETTLED = 20           -- s in a level before the host's current state is saved for a joining client
 
 local gvas = require("gvas")
 
@@ -80,13 +82,14 @@ function M.new(log)
         rx = nil,          -- client: { id, total, parts = { [offset] = bytes }, got }
         phase = nil,       -- client: nil | "menu" | "continue" | "loading" | "done"
         phaseAt = 0,
+        outgoing = {},     -- host: saves on their way to a client, waiting for the game to write the file
         lastLoaded = 0,    -- client: id of the last transfer loaded (the host numbers them)
         stats = { sentBytes = 0, recvBytes = 0, loads = 0 },
     }
     local now = 0
 
     function W.setRole(role)
-        W.role, W.rx, W.phase, W.lastLoaded = role, nil, nil, 0
+        W.role, W.rx, W.phase, W.lastLoaded, W.outgoing = role, nil, nil, 0, {}
         W.backpackTaken = false
     end
 
@@ -94,18 +97,42 @@ function M.new(log)
     function W.hostSendTo(sendTo)
         local gi = FindFirstOf("GI_LimaGameInstance_C")
         if not valid(gi) then log("worldsync: no game instance"); return end
-        pcall(function() gi:SaveGameData(false) end)
         local slot = "LimaSaveGame"
         pcall(function() slot = gi.SlotName:ToString() end)
-        local data = readFile(SAVES .. slot .. ".sav")
-        if not data then log("worldsync: cannot read " .. slot .. ".sav"); return end
-        local id = W.nextId
+        local before = readFile(SAVES .. slot .. ".sav")
+        -- SaveGameData writes the save object as the game's last MasterSave left it: a friend joining
+        -- in the middle of a level got the backpack from back then. Only in a settled world: right
+        -- after a level change the character may still be loading, and the game has just saved anyway.
+        pcall(function()
+            local me = require("aggro").localPlayer()
+            local gs = StaticFindObject("/Script/Engine.Default__GameplayStatics")
+            if valid(me) and not inMenu() and me.Health > 0 and gs:GetRealTimeSeconds(me) > SETTLED then
+                gi:MasterSave()
+                log("worldsync: saved the current state first")
+            end
+        end)
+        pcall(function() gi:SaveGameData(false) end)
+        table.insert(W.outgoing, { sendTo = sendTo, slot = slot, before = before, at = now })
+    end
+
+    -- The game writes the file in the background: 180 ms later in the test. Read at once, it was
+    -- always the save before this one (0.13.0 and earlier, dual test 2026-12-24). So: when the file has
+    -- changed and is the same twice in a row, or after SAVE_WAIT (nothing new to save).
+    local function outgoingTick(o)
+        local data = readFile(SAVES .. o.slot .. ".sav")
+        local fresh = data and data ~= o.before and data == o.last
+        o.last = data
+        if not fresh and now - o.at < SAVE_WAIT then return false end
+        if not data then log("worldsync: cannot read " .. o.slot .. ".sav"); return true end
+        local id, slot, sendTo = W.nextId, o.slot, o.sendTo
         W.nextId = id + 1
         for off = 0, #data - 1, CHUNK do
             sendTo(id, #data, off, data:sub(off + 1, math.min(off + CHUNK, #data)))
         end
         W.stats.sentBytes = W.stats.sentBytes + #data
-        log(string.format("worldsync: sent the host save (%s, %d bytes) as transfer %d", slot, #data, id))
+        log(string.format("worldsync: sent the host save (%s, %d bytes) as transfer %d, %s", slot, #data, id,
+            fresh and string.format("written after %.1f s", now - o.at) or "no newer file"))
+        return true
     end
 
     -- Client: one chunk from the host.
@@ -160,9 +187,15 @@ function M.new(log)
     -- Own game-thread loop (main.lua): drives the reload through level changes.
     function W.tick(dt)
         now = now + dt
+        for i = #W.outgoing, 1, -1 do
+            local ok, done = pcall(outgoingTick, W.outgoing[i])
+            if not ok then log("worldsync: sending the save failed: " .. tostring(done)) end
+            if done or not ok then table.remove(W.outgoing, i) end
+        end
         if not W.phase or W.phase == "done" then return end
         if now - W.phaseAt > STEP_TIMEOUT then
             log("worldsync: step '" .. W.phase .. "' timed out")
+            if W.onProblem then pcall(W.onProblem, "加载房主的世界超时（步骤 " .. W.phase .. "）。可以离开联机后重新加入") end
             W.phase = "done"
             return
         end
@@ -198,8 +231,11 @@ function M.new(log)
         end
     end
 
+    -- Between the host's first chunk and our arrival in its world.
+    function W.busy() return W.rx ~= nil or (W.phase ~= nil and W.phase ~= "done") end
+
     function W.clear()
-        W.role, W.rx = nil, nil
+        W.role, W.rx, W.outgoing = nil, nil, {}
         if W.phase ~= "loading" then W.phase = nil end
     end
 

@@ -10,6 +10,19 @@
 --   ENEMY_DESPAWN when the actor is gone. A joining client gets the whole pool.
 -- Client: spawns the same class, destroys its AI controller (no local brain) and moves it to
 --   the host's interpolated transform. Enemies the client's own game spawns are destroyed.
+-- Animation (2026-12-24, build 26948067, real Boss 04 fight; research/phase5-01-maturity.md):
+--   * Every attack goes through CH_AI_Base_C:PerformAttack(AttackNumber), which plays its montage
+--     with the native PlayMontageCallbackProxy.CreateProxyObjectForPlayMontage (both hookable).
+--   * ENEMY_ANIM 38: ordinary enemies replay the montage on the mirror (picture only, their
+--     bullets are routed separately); bosses replay PerformAttack itself on the brainless mirror,
+--     so clients get the telegraphs, shockwaves and grenades too, aimed at their own player.
+--   * Walking: the mirror's CharacterMovement.Velocity is set from the host's movement (with
+--     MOVE_None the engine leaves it alone), which is what animation blueprints read.
+-- A boss has several stages: its Health drops to 0 or below at the end of EACH, then it is stunned
+--   until the wave of enemies that comes with it is dead, and refills. Stage counts DOWN (2, 1, 0 of
+--   NumberOfBossStages 3), Alive? stays true until the end of the last one (whole fight traced
+--   2026-12-24). A CH_AI_Tick that blows itself up is dead with its Health untouched. So: dead is
+--   Alive? false, for everything.
 -- Spawning/destroying never happens inside a hook callback (that deadlocked the game thread):
 --   hooks only queue work, the network loop (a game-thread delayed action) does it.
 
@@ -51,6 +64,14 @@ end
 local function wrap(a) return (a + 540) % 360 - 180 end
 local function dist2(a, b) local dx, dy, dz = a.X - b.X, a.Y - b.Y, a.Z - b.Z; return dx * dx + dy * dy + dz * dz end
 local STATE_EVERY = 0.05
+local JUMP = 1500               -- units between two states (50 ms): a teleport
+local STATE_KEEPALIVE = 0.5     -- an enemy that has not moved or lost health is sent this often
+local ENEMY_BASE = "/Game/ProjectLima/Blueprints/Characters/Enemies/CH_AI_Base.CH_AI_Base_C"
+local BOSS_BASE = "/Game/ProjectLima/Blueprints/Characters/Enemies/Boss/CH_AI_Boss.CH_AI_Boss_C"
+local MONTAGE_PROXY = "/Script/AnimGraphRuntime.PlayMontageCallbackProxy:CreateProxyObjectForPlayMontage"
+local ANIM_MONTAGE, ANIM_ATTACK, ANIM_STAGE = 1, 2, 3     -- 3: a boss stage ended (a = Stage), its loot drops
+local BOSS_REPLAY_FOR = 8       -- s after a replayed boss attack in which its bullets/blasts are not forwarded
+local RESPAWN_TRIES = 5         -- a mirror whose actor vanished is made again at most this often
 local INTERP_DELAY = 0.12
 local KEEP = 1.0
 
@@ -72,6 +93,18 @@ local function objectPath(obj)
     return full:match("%s(%S+)$") or full
 end
 local function classPath(actor) return objectPath(actor:GetClass()) end
+-- Object names are unique for the life of the process (..._C_2147477073); addresses are reused.
+local function nameOf(actor) return actor:GetFName():ToString() end
+local function num(actor, prop)
+    local ok, v = pcall(function() return actor[prop] end)
+    return ok and type(v) == "number" and v or nil
+end
+-- Boss stages: Stage, NumberOfBossStages (nil, nil for everything that is not a CH_AI_Boss_C).
+local function stages(actor)
+    local n = num(actor, "NumberOfBossStages")
+    if not n or n < 1 then return nil, nil end
+    return num(actor, "Stage"), n
+end
 
 local function findClass(path)
     local c = StaticFindObject(path)
@@ -90,12 +123,16 @@ function M.new(log, hud)
         idOf = {},               -- actor address -> id (host)
         nextId = 1,
         pendingAdds = {},        -- actors seen by the AddEnemyPool hook, not yet handled
+        props = {},              -- { actor, ticks left }: a boss of the intro sequence, or one still in it
         pendingSpawns = {},      -- client: { id, path, x, y, z, yaw }
         mirrors = {},            -- client: actor address -> net id (ours, keep them)
         pendingHits = {},        -- client: hit intents caught by the damage hooks, not yet sent
         hostHits = {},           -- host: hit intents received, applied in hostTick
         hostShots = {},          -- host: enemy bullets seen by the fire hook, routed in hostTick
         clientShots = {},        -- client: bullets aimed at us, replayed in clientTick
+        hostAnims = {},          -- host: montages / boss attacks seen by the hooks, sent in hostTick
+        clientAnims = {},        -- client: the same, to replay in clientTick
+        unknown = {},            -- client: id -> states received for an enemy we have no mirror of
         stats = { spawned = 0, removed = 0, killedLocal = 0, hitsSent = 0, hitsApplied = 0, hitsRejected = 0,
                   shotsSent = 0, shotsReplayed = 0 },
     }
@@ -110,10 +147,11 @@ function M.new(log, hud)
     --   * count: for each new non-boss enemy, extra copies of its class spawn next to it
     --     (expected extras = factor - 1), capped. Extras never spawn extras.
     E.scaling = { health = 1.5, count = 1.5 }
-    local extraAddrs = {}            -- address -> true for enemies we spawned as extras
+    local extraNames = {}            -- object name -> true for enemies we spawned as extras
     local extraTimes = {}            -- os.clock() of recent extra spawns (rate cap)
     local EXTRA_MAX_PER_10S, POOL_CAP = 8, 45
-    E.stats.extras, E.stats.scaled = 0, 0
+    E.stats.extras, E.stats.scaled, E.stats.anims, E.stats.respawned = 0, 0, 0, 0
+    E.now = 0                        -- s of session time (host)
     -- Host: who each enemy is after (Phase 3.4b, aggro.lua).
     E.aggro = aggroLib.new(log, E)
 
@@ -148,6 +186,40 @@ function M.new(log, hud)
         if dir then pcall(function() local v = dir:get(); h.x, h.y, h.z = v.X, v.Y, v.Z end) end
         if hit then pcall(function() h.bone = hit:get().BoneName:ToString() end) end
         table.insert(E.pendingHits, h)
+    end
+
+    -- Host: an enemy plays a montage / starts an attack. Hook callbacks: queue only.
+    local function onMontage(mesh, montage, rate, pos, section)
+        if E.role ~= "host" or #E.hostAnims >= 64 then return end
+        local c, m = mesh:get(), montage:get()
+        if not valid(c) or not valid(m) then return end
+        local owner = c:GetOuter()
+        if not valid(owner) then return end
+        local id = E.idOf[owner:GetAddress()]
+        local e = id and E.byId[id]
+        if not e then return end
+        local ev = { op = ANIM_MONTAGE, id = id, path = objectPath(m), rate = 1, pos = 0, section = "" }
+        pcall(function() ev.rate = rate:get() end)
+        pcall(function() ev.pos = pos:get() end)
+        pcall(function() ev.section = section:get():ToString() end)
+        table.insert(E.hostAnims, ev)
+    end
+    local function onAttack(self, n)
+        if E.role ~= "host" or #E.hostAnims >= 64 then return end
+        local a = self:get()
+        if not valid(a) then return end
+        local id = E.idOf[a:GetAddress()]
+        local e = id and E.byId[id]
+        if not e or not e.boss then return end
+        table.insert(E.hostAnims, { op = ANIM_ATTACK, id = id, n = n:get() })
+    end
+
+    local function onStageLoot(self)
+        if E.role ~= "host" then return end
+        local a = self:get()
+        if not valid(a) then return end
+        local id = E.idOf[a:GetAddress()]
+        if id and E.byId[id] then table.insert(E.hostAnims, { op = ANIM_STAGE, id = id, n = num(a, "Stage") or 0 }) end
     end
 
     -- Host: the host's own shots/blows on an enemy (for "it attacks whoever hit it last").
@@ -188,6 +260,15 @@ function M.new(log, hud)
             hostHitHooked = true
             log("enemies: host hit hooks " .. tostring(ok1) .. "/" .. tostring(ok2))
         end
+        if not E.animHooked and E.role == "host" then
+            pcall(LoadAsset, ENEMY_BASE)
+            local ok1 = pcall(RegisterHook, MONTAGE_PROXY, function(_, mesh, m, rate, pos, sec) pcall(onMontage, mesh, m, rate, pos, sec) end)
+            local ok2 = pcall(RegisterHook, ENEMY_BASE .. ":PerformAttack", function(self, n) pcall(onAttack, self, n) end)
+            pcall(LoadAsset, BOSS_BASE)
+            local ok3 = pcall(RegisterHook, BOSS_BASE .. ":SpawnBossStageLoot", function(self) pcall(onStageLoot, self) end)
+            E.animHooked = true
+            log("enemies: animation hooks montage " .. tostring(ok1) .. ", attack " .. tostring(ok2) .. ", boss stage " .. tostring(ok3))
+        end
         if not fireHooked and E.role == "host" then
             local ok, err = pcall(RegisterHook, PC_FIRE, function(_, t, kind, resp)
                 if E.role == "host" then pcall(onFire, t, kind, resp) end
@@ -200,27 +281,60 @@ function M.new(log, hud)
     function E.setRole(role)
         pcall(E.aggro.clear)
         E.role = role
-        extraAddrs, extraTimes = {}, {}
+        extraNames, extraTimes = {}, {}
         E.byId, E.idOf, E.pendingAdds, E.pendingSpawns, E.mirrors = {}, {}, {}, {}, {}
         E.pendingHits, E.hostHits, E.hostShots, E.clientShots = {}, {}, {}, {}
+        E.hostAnims, E.clientAnims, E.unknown, E.props = {}, {}, {}, {}
         tryHook()
     end
 
     ---------------------------------------------------------------------------------------
     -- host
 
+    -- The engine gives a dead enemy's address to a new one: an address alone made the newcomer
+    -- look already tracked, and clients never saw it. The object name tells them apart.
+    local function forget(id)
+        local e = E.byId[id]
+        if e and e.addr and E.idOf[e.addr] == id then E.idOf[e.addr] = nil end
+        E.byId[id] = nil
+    end
+
+    local function tracked(actor)
+        local id = E.idOf[actor:GetAddress()]
+        local e = id and E.byId[id]
+        if not e then return nil end
+        return e.name == nameOf(actor) and id or nil
+    end
+
     local function track(actor, send)
         local addr = actor:GetAddress()
-        if E.idOf[addr] then return end
+        if tracked(actor) then return end
+        local stale = E.idOf[addr]
+        if stale and E.byId[stale] then send("ENEMY_DESPAWN", true, stale); forget(stale) end
         local id = E.nextId
         E.nextId = id + 1
         local path = classPath(actor)
+        local _, nStages = stages(actor)
         E.idOf[addr] = id
-        E.byId[id] = { actor = actor, path = path }
+        E.byId[id] = { actor = actor, path = path, addr = addr, name = nameOf(actor), boss = nStages ~= nil }
         local l, r = actor:K2_GetActorLocation(), actor:K2_GetActorRotation()
         send("ENEMY_SPAWN", true, id, path, l.X, l.Y, l.Z, r.Yaw)
         E.stats.spawned = E.stats.spawned + 1
         log(string.format("enemies: host tracks #%d %s", id, path:match("([^.]+)$") or path))
+    end
+
+    -- The intro sequence spawns its own boss into the level and into the enemy pool (at the origin,
+    -- no controller, no collision, never moves; Boss_04, 2026-12-24). Clients got a second boss of it.
+    local PROP_TICKS = 1200
+    local function inSequence(actor)
+        return actor:GetFullName():lower():find("boss", 1, true) ~= nil and not valid(actor.Controller)
+            and actor:GetActorEnableCollision() == false
+    end
+    local function trackOrWait(actor, send)
+        if tracked(actor) then return false end
+        if inSequence(actor) then table.insert(E.props, { actor, PROP_TICKS }); return false end
+        track(actor, send)
+        return true
     end
 
     local function factor(f, players)
@@ -236,12 +350,17 @@ function M.new(log, hud)
         local f = factor(E.scaling.health, players)
         if f <= 1 then return end
         for _, e in pairs(E.byId) do
-            if not e.scaled and not e.dead and valid(e.actor) then
+            -- A boss gets its real health only after its intro (1800 -> 24258, 2026-12-24), which
+            -- overwrote ours: it is raised again when its maximum is not the one we wrote.
+            local again = e.boss and e.scaled and e.scaledMax and (e.scalings or 0) < 3 and not e.dead and valid(e.actor)
+                and math.abs((num(e.actor, "MaxHealth") or e.scaledMax) - e.scaledMax) > 1
+            if (not e.scaled or again) and not e.dead and valid(e.actor) then
                 e.scaled = true
                 local hp, maxHp = health(e.actor)
                 if type(hp) == "number" and type(maxHp) == "number" and hp > 0 and maxHp > 0 then
                     e.actor.MaxHealth = maxHp * f
                     e.actor.Health = hp * f
+                    e.scaledMax, e.scalings = maxHp * f, (e.scalings or 0) + 1
                     E.stats.scaled = E.stats.scaled + 1
                     if E.stats.scaled <= 3 then
                         log(string.format("enemies: health x%.2f %s %.0f -> %.0f", f, e.path:match("([^.]+)$") or e.path, maxHp, maxHp * f))
@@ -254,7 +373,7 @@ function M.new(log, hud)
     -- Host: a new enemy entered the pool; maybe spawn extra copies of it next to it.
     function E.spawnExtras(actor, players)
         local addr = actor:GetAddress()
-        if extraAddrs[addr] then return end
+        if extraNames[nameOf(actor)] then return end
         local f = factor(E.scaling.count, players)
         if f <= 1 then return end
         local e = E.byId[E.idOf[addr]]
@@ -279,7 +398,7 @@ function M.new(log, hud)
             local x = world:SpawnActor(cls, { X = l.X + math.cos(ang) * d, Y = l.Y + math.sin(ang) * d, Z = l.Z + 40 },
                 { Pitch = 0, Yaw = r.Yaw, Roll = 0 })
             if valid(x) then
-                extraAddrs[x:GetAddress()] = true
+                extraNames[nameOf(x)] = true
                 pcall(function() x:SpawnEnemyImmediate(false) end)
                 table.insert(extraTimes, now)
                 alive = alive + 1
@@ -292,9 +411,11 @@ function M.new(log, hud)
     -- Everything already tracked, to one client that joins mid-fight (sendTo is bound to it).
     function E.hostSendAll(sendTo)
         for id, e in pairs(E.byId) do
-            if valid(e.actor) then
+            -- not the dying ones: their ENEMY_DEATH is already out, the mirror would never go away
+            if valid(e.actor) and not e.dead then
                 local l, r = e.actor:K2_GetActorLocation(), e.actor:K2_GetActorRotation()
                 sendTo("ENEMY_SPAWN", true, id, e.path, l.X, l.Y, l.Z, r.Yaw)
+                e.sentAt = nil                              -- its state follows with the next batch
             end
         end
     end
@@ -305,8 +426,16 @@ function M.new(log, hud)
         local pool = gm.EnemyPool
         for i = 1, pool:GetArrayNum() do
             local a = pool[i]
-            if valid(a) then track(a, send) end
+            if valid(a) then trackOrWait(a, send) end
         end
+    end
+
+    -- New world: our enemies went with the old one, and actors of it may still look valid. Those the
+    -- hook has already queued (pendingAdds) belong to the new one.
+    function E.hostWorldChanged()
+        E.byId, E.idOf, E.props = {}, {}, {}
+        E.hostHits, E.hostShots, E.hostAnims = {}, {}, {}
+        E.hostAdoptPool(function() end)          -- nobody is in this world yet (session.lua, RESYNC)
     end
 
     -- Client hit intent (session.lua, already checked to come from a known peer).
@@ -356,6 +485,9 @@ function M.new(log, hud)
         for _, s in ipairs(shots) do
             local best = nil
             local who = E.aggro.targetOf(s.id)
+            local se = E.byId[s.id]
+            -- a boss attack that clients replay fires its own bullets there
+            if se and se.replayUntil and E.now < se.replayUntil then who = "host" end
             if who then
                 if who ~= "host" then
                     for _, r in ipairs(ctx.remote) do if r.id == who then best = r end end
@@ -384,6 +516,7 @@ function M.new(log, hud)
     end
 
     function E.hostTick(dt, send, ctx)
+        E.now = E.now + dt
         tryHook()
         local okA, errA = pcall(E.aggro.tick, dt, ctx and ctx.remote or {})
         if not okA then log("enemies: aggro tick failed: " .. tostring(errA)) end
@@ -404,13 +537,17 @@ function M.new(log, hud)
         local players = 1 + ((ctx and ctx.peers) or 0)
         for _, a in ipairs(adds) do
             if valid(a) then
-                local fresh = not E.idOf[a:GetAddress()]
-                track(a, send)
-                if fresh then
+                if trackOrWait(a, send) then
                     local ok, err = pcall(E.spawnExtras, a, players)
                     if not ok then log("enemies: extra spawn failed: " .. tostring(err)) end
                 end
             end
+        end
+        for i = #E.props, 1, -1 do
+            local p = E.props[i]
+            p[2] = p[2] - 1
+            if p[2] <= 0 or not valid(p[1]) then table.remove(E.props, i)
+            elseif not inSequence(p[1]) then table.remove(E.props, i); if not tracked(p[1]) then track(p[1], send) end end
         end
         local okS, errS = pcall(E.scaleHealth, players)
         if not okS then log("enemies: health scaling failed: " .. tostring(errS)) end
@@ -432,42 +569,166 @@ function M.new(log, hud)
             end
         end
 
+        local anims = E.hostAnims
+        E.hostAnims = {}
+        for _, ev in ipairs(anims) do
+            local e = E.byId[ev.id]
+            if e and not e.dead then
+                if ev.op == ANIM_ATTACK then
+                    e.replayUntil = E.now + BOSS_REPLAY_FOR
+                    e.attackAt = E.now
+                    send("ENEMY_ANIM", true, ev.id, ANIM_ATTACK, ev.n or 0, 0, "", "")
+                    E.stats.anims = E.stats.anims + 1
+                elseif ev.op == ANIM_STAGE then
+                    send("ENEMY_ANIM", true, ev.id, ANIM_STAGE, ev.n, 0, "", "")
+                elseif not (e.boss and ev.path:find("Attack", 1, true)) then
+                    -- a boss's attack montages come with the replayed attack
+                    send("ENEMY_ANIM", true, ev.id, ANIM_MONTAGE, ev.rate, ev.pos, ev.path, ev.section)
+                    E.stats.anims = E.stats.anims + 1
+                end
+            end
+        end
+
         timer = timer + dt
         if timer < STATE_EVERY then return end
         timer = 0
         for id, e in pairs(E.byId) do
-            if valid(e.actor) then
+            if valid(e.actor) and e.dead then
+                -- nothing more to say until the game removes it (then ENEMY_DESPAWN)
+            elseif valid(e.actor) then
                 local l, r = e.actor:K2_GetActorLocation(), e.actor:K2_GetActorRotation()
                 local hp, maxHp = health(e.actor)
-                send("ENEMY_STATE", false, id, l.X, l.Y, l.Z, r.Yaw, hp or -1, maxHp or -1)
-                if hp and hp <= 0 and not e.dead then
+                hp, maxHp = hp or -1, maxHp or -1
+                local moved = not e.sentAt or E.now - e.sentAt >= STATE_KEEPALIVE or hp ~= e.sHp or maxHp ~= e.sMax
+                    or math.abs(l.X - e.sX) > 1 or math.abs(l.Y - e.sY) > 1 or math.abs(l.Z - e.sZ) > 1 or math.abs(wrap(r.Yaw - e.sYaw)) > 1
+                if moved then
+                    e.sentAt, e.sX, e.sY, e.sZ, e.sYaw, e.sHp, e.sMax = E.now, l.X, l.Y, l.Z, r.Yaw, hp, maxHp
+                    send("ENEMY_STATE", false, id, l.X, l.Y, l.Z, r.Yaw, hp, maxHp)
+                end
+                local empty = hp <= 0 and hp ~= -1 or (hp == -1 and (num(e.actor, "Health") or 1) <= 0)
+                local okL, alive = pcall(function() return e.actor["Alive?"] end)
+                if okL and alive == true then e.wasAlive = true end
+                if (okL and alive == false and e.wasAlive) or (empty and not e.boss) then
                     e.dead = true
                     send("ENEMY_DEATH", true, id)
-                    log("enemies: host #" .. id .. " died")
+                    log("enemies: host #" .. id .. " died" .. (e.boss and " (boss)" or ""))
+                elseif empty and e.boss then
+                    -- the end of a boss stage is not its death
+                    local stage, of = stages(e.actor)
+                    if e.stageSeen ~= stage then
+                        e.stageSeen = stage
+                        log(string.format("enemies: boss #%d finished a stage, %s of %s left", id, tostring((stage or 0) + 1), tostring(of)))
+                    end
                 end
             else
                 send("ENEMY_DESPAWN", true, id)
-                E.byId[id] = nil
+                forget(id)
                 E.stats.removed = E.stats.removed + 1
             end
         end
+    end
+
+    -- Host: is this actor a boss whose current attack clients replay by themselves? (damagesync.lua:
+    -- its blasts are not forwarded then, they happen there anyway)
+    function E.isReplayedBoss(actor)
+        if E.role ~= "host" or not valid(actor) then return false end
+        local e = E.byId[E.idOf[actor:GetAddress()] or -1]
+        return e ~= nil and e.replayUntil ~= nil and E.now < e.replayUntil
     end
 
     ---------------------------------------------------------------------------------------
     -- client
 
     function E.clientOnSpawn(id, path, x, y, z, yaw)
+        E.unknown[id] = nil
         if E.byId[id] then return end
+        for _, p in ipairs(E.pendingSpawns) do if p.id == id then return end end
         table.insert(E.pendingSpawns, { id = id, path = path, x = x, y = y, z = z, yaw = yaw })
+    end
+
+    -- An enemy that died or vanished while its mirror was still waiting to be made.
+    local function dropPending(id)
+        for i = #E.pendingSpawns, 1, -1 do
+            if E.pendingSpawns[i].id == id then table.remove(E.pendingSpawns, i) end
+        end
+    end
+
+    -- Our world was (re)loaded: every mirror went with the old one. session.lua asks the host for
+    -- the enemies again once we are in its level (RESYNC).
+    -- sameWorld: only our copies are out of date (reconnected), so take them down.
+    function E.clientWorldChanged(sameWorld)
+        if sameWorld then
+            for _, e in pairs(E.byId) do
+                if valid(e.actor) then pcall(function() e.actor:K2_DestroyActor() end) end
+            end
+        end
+        E.byId, E.mirrors, E.pendingSpawns, E.pendingAdds = {}, {}, {}, {}
+        E.pendingHits, E.clientShots, E.clientAnims, E.unknown = {}, {}, {}, {}
+    end
+
+    -- True once when the host keeps talking about enemies we have no mirror of (a lost spawn).
+    function E.clientMissing()
+        for id, n in pairs(E.unknown) do
+            if n >= 40 then E.unknown = {}; return id end
+        end
+        return nil
     end
 
     function E.clientOnState(now, id, x, y, z, yaw, hp, maxHp)
         local e = E.byId[id]
-        if not e then return end
+        if not e then
+            for _, p in ipairs(E.pendingSpawns) do
+                if p.id == id then p.x, p.y, p.z, p.yaw = x, y, z, yaw; return end
+            end
+            E.unknown[id] = (E.unknown[id] or 0) + 1
+            return
+        end
         local s = e.samples
+        local l = s[#s]
+        if l and (l.X - x) ^ 2 + (l.Y - y) ^ 2 + (l.Z - z) ^ 2 > JUMP * JUMP then
+            for i = #s, 1, -1 do s[i] = nil end          -- it teleported: no gliding through the map
+        end
         table.insert(s, { t = now, X = x, Y = y, Z = z, Yaw = yaw })
         while #s > 2 and s[2].t < now - KEEP do table.remove(s, 1) end
         if hp and hp >= 0 then e.hostHp, e.hostMaxHp = hp, maxHp end
+    end
+
+    function E.clientOnAnim(id, op, a, b, path, section)
+        if #E.clientAnims < 64 then table.insert(E.clientAnims, { id = id, op = op, a = a, b = b, path = path, section = section }) end
+    end
+
+    -- Network loop: the montage / boss attack on our mirror. The local copy of a boss attack aims at
+    -- and hurts our own player, as the game's code does for player 0.
+    local function replayAnims()
+        local list = E.clientAnims
+        E.clientAnims = {}
+        for _, ev in ipairs(list) do
+            local e = E.byId[ev.id]
+            if e and valid(e.actor) and not e.dead and not e.dieQueued then
+                local ok, err = pcall(function()
+                    if ev.op == ANIM_ATTACK then
+                        e.actor:PerformAttack(math.floor(ev.a + 0.5))
+                    elseif ev.op == ANIM_STAGE then
+                        -- everyone gets a copy of the stage's loot too
+                        e.actor.Stage = math.floor(ev.a + 0.5)
+                        e.actor:SpawnBossStageLoot()
+                        log(string.format("enemies: boss mirror #%d, stage %d, loot dropped", ev.id, e.actor.Stage))
+                    else
+                        local m = StaticFindObject(ev.path)
+                        if not valid(m) then pcall(LoadAsset, ev.path); m = StaticFindObject(ev.path) end
+                        if valid(m) then
+                            local sec = ev.section ~= "" and ev.section ~= "None" and FName(ev.section) or FName("None")
+                            e.actor:PlayAnimMontage(m, ev.a > 0 and ev.a or 1, sec)
+                        end
+                    end
+                end)
+                E.stats.anims = E.stats.anims + 1
+                if E.stats.anims <= 5 or not ok and E.stats.anims <= 50 then
+                    log(string.format("enemies: mirror #%d plays %s%s", ev.id, ev.op == ANIM_ATTACK and ("attack " .. math.floor(ev.a + 0.5)) or (ev.path:match("([^.]+)$") or ev.path),
+                        ok and "" or (" FAILED " .. tostring(err))))
+                end
+            end
+        end
     end
 
     function E.clientOnShot(id, x, y, z, dp, dy, kind)
@@ -503,13 +764,15 @@ function M.new(log, hud)
 
     function E.clientOnDeath(id)
         local e = E.byId[id]
-        if e then e.dieQueued = true end
+        if e then e.dieQueued = true else dropPending(id) end
     end
 
     function E.clientOnDespawn(id)
         local e = E.byId[id]
-        if not e then return end
+        E.unknown[id] = nil
+        if not e then dropPending(id); return end
         E.byId[id] = nil
+        if e.addr then E.mirrors[e.addr] = nil end
         if valid(e.actor) then
             E.mirrors[e.actor:GetAddress()] = nil
             pcall(function() e.actor:K2_DestroyActor() end)
@@ -539,6 +802,22 @@ function M.new(log, hud)
         pcall(function() if actor.bCanBeDamaged ~= false then actor.bCanBeDamaged = false end end)
     end
 
+    -- The arena and its boss know each other; the boss of a client's arena is our mirror.
+    local function linkArena(actor)
+        local l = actor:K2_GetActorLocation()
+        local best, bestD = nil, 20000 * 20000
+        for _, a in ipairs(FindAllOf("BP_BossFightArena_Master_C") or {}) do
+            if valid(a) and not a:GetFullName():find("Default__", 1, true) then
+                local m = a:K2_GetActorLocation()
+                local d = (l.X - m.X) ^ 2 + (l.Y - m.Y) ^ 2
+                if d < bestD then best, bestD = a, d end
+            end
+        end
+        if not best then return end
+        local ok, err = pcall(function() actor.ArenaOwner = best; best.BossActor = actor end)
+        log("enemies: boss mirror linked to " .. best:GetClass():GetFName():ToString() .. " " .. (ok and "ok" or tostring(err)))
+    end
+
     local function spawnMirror(world, p)
         local cls = findClass(p.path)
         if not cls then log("enemies: class not loadable " .. p.path); return end
@@ -554,7 +833,10 @@ function M.new(log, hud)
             if valid(c) then c:K2_DestroyActor() end
         end)
         pcall(function() actor.CharacterMovement:SetMovementMode(0, 0) end)
-        E.byId[p.id] = { actor = actor, path = p.path, samples = {} }
+        local _, nStages = stages(actor)
+        E.byId[p.id] = { actor = actor, path = p.path, samples = p.samples or {}, addr = actor:GetAddress(), name = nameOf(actor),
+            boss = nStages ~= nil, tries = p.tries or 0, madeAt = os.clock() }
+        if nStages then linkArena(actor) end
         E.stats.spawned = E.stats.spawned + 1
         log(string.format("enemies: client mirror #%d %s", p.id, p.path:match("([^.]+)$") or p.path))
     end
@@ -568,6 +850,13 @@ function M.new(log, hud)
             for _, p in ipairs(spawns) do
                 local ok, err = pcall(spawnMirror, world, p)
                 if not ok then log("enemies: mirror #" .. p.id .. " failed: " .. tostring(err)) end
+            end
+        end
+        for i = #E.props, 1, -1 do
+            local p = E.props[i]
+            if os.clock() > p[2] then
+                table.remove(E.props, i)
+                if valid(p[1]) and nameOf(p[1]) == p[3] and inSequence(p[1]) then pcall(function() p[1]:K2_DestroyActor() end) end
             end
         end
         -- The AI controller is attached after SpawnActor returns, so destroying it at spawn
@@ -599,19 +888,52 @@ function M.new(log, hud)
                     -- Co-op rule "everyone gets a copy" (user, 2026-11-05): the mirror drops loot in
                     -- this client's own world (DeathEvent(BypassDrops? = false)), so every player
                     -- picks up their own money/ammo/health. The host's enemy drops on the host.
-                    local ok, err = pcall(function() e.actor:DeathEvent(not DROPS_ON_CLIENTS) end)
+                    -- A boss copy still thinks it is in its first stage: DeathEvent would only move it on.
+                    local ok, err = pcall(function()
+                        if e.boss then
+                            -- the boss's own way to die: FinalDeathEvent -> arena BossDefeated -> rewards, hatch
+                            e.actor.Stage = 0
+                            linkArena(e.actor)
+                            e.actor:InitiateDeathEvent(false, false)
+                            return
+                        end
+                        e.actor:DeathEvent(not DROPS_ON_CLIENTS)
+                    end)
                     log("enemies: mirror #" .. id .. " death " .. (ok and "played" or ("FAILED: " .. tostring(err))))
                 end
             end
         end
 
+        -- A mirror the game removed (streaming, a kill volume) is made again where the host has it.
+        for id, e in pairs(E.byId) do
+            if not valid(e.actor) and not e.dead and not e.dieQueued then
+                E.byId[id] = nil
+                if e.addr then E.mirrors[e.addr] = nil end
+                local s = e.samples and e.samples[#e.samples]
+                if s and (e.tries or 0) < RESPAWN_TRIES then
+                    table.insert(E.pendingSpawns, { id = id, path = e.path, x = s.X, y = s.Y, z = s.Z, yaw = s.Yaw, tries = (e.tries or 0) + 1 })
+                    E.stats.respawned = E.stats.respawned + 1
+                    if E.stats.respawned <= 5 then log("enemies: mirror #" .. id .. " was gone, making it again") end
+                end
+            end
+        end
+
+        local okA, errA = pcall(replayAnims)
+        if not okA then log("enemies: animation replay failed: " .. tostring(errA)) end
         local okS, errS = pcall(replayShots)
         if not okS then log("enemies: shot replay failed: " .. tostring(errS)) end
 
         local adds = E.pendingAdds
         E.pendingAdds = {}
         for _, a in ipairs(adds) do
-            if valid(a) and not E.mirrors[a:GetAddress()] then
+            local mid = valid(a) and E.mirrors[a:GetAddress()] or nil
+            local me = mid and E.byId[mid]
+            local ours = mid ~= nil and (me == nil or me.name == nil or me.name == nameOf(a))
+            if valid(a) and not ours and inSequence(a) then
+                -- The boss of our intro sequence: the sequence removes it, but not always (two were
+                -- left after joining in the middle of a fight, 2026-12-24).
+                table.insert(E.props, { a, os.clock() + PROP_LIFE, nameOf(a) })
+            elseif valid(a) and not ours then
                 pcall(function() a:K2_DestroyActor() end)
                 E.stats.killedLocal = E.stats.killedLocal + 1
                 log("enemies: removed a locally spawned enemy (host owns enemies)")
@@ -638,6 +960,16 @@ function M.new(log, hud)
                     x, y, z, yaw = lerp(a.X, b.X, t), lerp(a.Y, b.Y, t), lerp(a.Z, b.Z, t), lerpYaw(a.Yaw, b.Yaw, t)
                 end
                 e.actor:K2_SetActorLocationAndRotation({ X = x, Y = y, Z = z }, { Pitch = 0, Yaw = yaw, Roll = 0 }, false, {}, true)
+                -- speed for the walk/run animations (see the header)
+                local dt = b.t - a.t
+                local v = { X = 0, Y = 0, Z = 0 }
+                if b ~= a and dt > 0.01 and rt < b.t then
+                    v = { X = (b.X - a.X) / dt, Y = (b.Y - a.Y) / dt, Z = (b.Z - a.Z) / dt }
+                end
+                if v.X ~= 0 or v.Y ~= 0 or v.Z ~= 0 or e.moving then
+                    e.moving = v.X ~= 0 or v.Y ~= 0 or v.Z ~= 0
+                    e.actor.CharacterMovement.Velocity = v
+                end
             end
         end
     end
@@ -651,6 +983,7 @@ function M.new(log, hud)
         end
         E.byId, E.idOf, E.pendingAdds, E.pendingSpawns, E.mirrors = {}, {}, {}, {}, {}
         E.pendingHits, E.hostHits, E.hostShots, E.clientShots = {}, {}, {}, {}
+        E.hostAnims, E.clientAnims, E.unknown = {}, {}, {}
         E.role = nil
     end
 

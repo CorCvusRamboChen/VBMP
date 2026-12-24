@@ -18,6 +18,8 @@ local M = {}
 local INTERP_DELAY = 0.12        -- seconds behind the newest sample
 local KEEP = 1.5                 -- seconds of samples kept
 local MAX_EXTRAPOLATE = 0.25     -- hold position if packets stop for longer than this
+local JUMP = 1500                -- units between two samples: a teleport, not a run - no gliding through the map
+local GONE_AFTER = 5             -- s without a position: loading or in a menu, not standing there
 local PUPPET_MESH = "/Game/ConversationGesturesAnimationPack/Demo/Characters/Mannequins/Meshes/SKM_Quinn_Simple.SKM_Quinn_Simple"
 -- Teammate body (user 2026-12-16: "要能够看到互相人物的形象，可以从怪物那边改造"): the Ranger
 -- enemy's mesh and its own locomotion animations, played as single animations (no AnimBP, no
@@ -28,7 +30,8 @@ local BODY_MESH = "/Game/ProjectLima/Meshes/Enemies/Ranger/SK_Ranger.SK_Ranger"
 local BODY_OVERLAY = "/Game/ElementalOverlays/Ice/BaseMaterial/M_IceOverlay2.M_IceOverlay2"
 local ANIM_DIR = "/Game/ProjectLima/Animations/AnimationExports/Enemies/Ranger/AS_ENM_Ranger_"
 local ANIMS = { "Idle", "Walk_F", "Walk_B", "Walk_L", "Walk_R", "Run_F", "Run_B", "Run_L", "Run_R",
-    "Run_FL", "Run_FR", "Run_BL", "Run_BR", "Fall_Loop_Up", "Fall_Loop_Down", "Attack_Primary" }
+    "Run_FL", "Run_FR", "Run_BL", "Run_BR", "Fall_Loop_Up", "Fall_Loop_Down", "Attack_Primary",
+    "Stagger_Loop" }             -- the last one: downed, waiting for a revive
 local WALK_SPEED, RUN_SPEED, AIR_SPEED = 40, 330, 300     -- units / s
 local NEAR_HIDE = 150             -- a body inside us is hidden (we load the same save spot)
 local FALLBACK_MESH = "/Engine/BasicShapes/Cylinder.Cylinder"
@@ -167,10 +170,16 @@ function M.new(log)
         if valid(p.tag) then pcall(function() p.tag:SetText(FText(name)) end) end
     end
 
+    function P.setDowned(id, downed) peerOf(id).downed = downed end
+
     function P.setLevel(id, level) peerOf(id).level = level end
 
     function P.push(id, now, x, y, z, yaw, pitch)
         local s = peerOf(id).samples
+        local l = s[#s]
+        if l and (l.X - x) ^ 2 + (l.Y - y) ^ 2 + (l.Z - z) ^ 2 > JUMP * JUMP then
+            for i = #s, 1, -1 do s[i] = nil end
+        end
         table.insert(s, { t = now, X = x, Y = y, Z = z, Yaw = yaw, Pitch = pitch })
         local cutoff = now - KEEP
         while #s > 2 and s[2].t < cutoff do table.remove(s, 1) end
@@ -184,6 +193,16 @@ function M.new(log)
 
     function P.clear()
         for id in pairs(P.peers) do P.remove(id) end
+    end
+
+    -- A new world (also a reload of the same level, as after a defeat) took the actors with it.
+    -- IsValid stays true for them for a while, so nothing made new ones and teammates were
+    -- invisible for the rest of the run (dual test 2026-12-24). Do not touch them, just forget them.
+    function P.worldChanged()
+        for _, p in pairs(P.peers) do
+            p.actor, p.tag, p.wantSpawn, p.anim, p.animError = nil, nil, nil, nil, nil
+            p.bodyShown, p.avatarUp = false, false
+        end
     end
 
     local function sampleAt(s, rt)
@@ -233,7 +252,8 @@ function M.new(log)
         local speed = math.sqrt(vx * vx + vy * vy)
         local want
         -- a shot from this teammate (avatars.lua sets fireTicks) shows as the Ranger's own attack clip
-        if (p.fireTicks or 0) > 0 then
+        if p.downed then want = "Stagger_Loop"
+        elseif (p.fireTicks or 0) > 0 then
             p.fireTicks = p.fireTicks - 1
             want = "Attack_Primary"
         elseif vz > AIR_SPEED then want = "Fall_Loop_Up"
@@ -281,6 +301,7 @@ function M.new(log)
         for _, p in pairs(P.peers) do
             local s = sampleAt(p.samples, ctx.now - INTERP_DELAY)
             local sameLevel = (p.level == nil or ctx.level == nil or p.level == ctx.level)
+                and #p.samples > 0 and ctx.now - p.samples[#p.samples].t < GONE_AFTER
             p.cur = (s and sameLevel) and s or nil      -- avatars.lua follows this pose
             if s and sameLevel then
                 if not valid(p.actor) then p.wantSpawn = { X = s.X, Y = s.Y, Z = s.Z } end

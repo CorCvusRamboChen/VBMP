@@ -27,17 +27,23 @@ local HOOK_EVERY = 2.0
 -- Self-test 2026-11-05: the ground where the teammate stood took more than 8 s to stream in
 -- after the arrival (it was there a few seconds later), so wait up to this long.
 local HOVER_MAX = 25
+-- A loading player spawns inside some region's sphere. That is where the save put them, not a team
+-- member walking ahead: announcing it teleported the host back to the joining client's spot.
+local QUIET_AFTER_LOAD = 10
+local JOIN_FAR = 4000            -- a client that loaded this far from the host is brought to it
+M.HOST_AT = "@host"              -- region name of "this is where the host is" (session.lua, RESYNC)
 
 local function valid(o) return type(o) == "userdata" and o:IsValid() end
 local function grid(v) return math.floor(v / 100 + 0.5) end
 
 function M.new(log, hud, localPlayer)
-    local R = { role = nil, out = {}, inbox = {}, pending = nil,
+    local R = { role = nil, HOST_AT = M.HOST_AT, out = {}, inbox = {}, pending = nil,
                 stats = { entered = 0, ignoredStandIn = 0, teleported = 0, received = 0 } }
     local hooked = false
     local hookT = HOOK_EVERY
     local announced = {}           -- region key -> true
     local now = 0
+    local quietUntil = 0
 
     local function keyOf(cls, x, y, z) return string.format("%s@%d,%d,%d", cls, grid(x), grid(y), grid(z)) end
 
@@ -57,6 +63,7 @@ function M.new(log, hud, localPlayer)
         local key = keyOf(cls, l.X, l.Y, l.Z)
         if announced[key] or #R.out >= 8 then return end
         announced[key] = true
+        if now < quietUntil then return end
         local p = me:K2_GetActorLocation()
         table.insert(R.out, { cls = cls, x = l.X, y = l.Y, z = l.Z, px = p.X, py = p.Y, pz = p.Z })
     end
@@ -70,7 +77,20 @@ function M.new(log, hud, localPlayer)
         log("region: hook " .. (ok and "ok" or ("FAILED " .. tostring(err))))
     end
 
-    function R.setRole(role) R.role = role; R.out, R.inbox, R.pending = {}, {}, nil; announced = {} end
+    function R.setRole(role) R.role = role; R.out, R.inbox, R.pending = {}, {}, nil; announced = {}; quietUntil = 0 end
+
+    -- New world (a level change, a new run): its regions have not been announced yet.
+    function R.worldChanged()
+        R.out, R.inbox, R.pending, R.hover, announced = {}, {}, nil, nil, {}
+        quietUntil = now + QUIET_AFTER_LOAD
+    end
+
+    local function distanceTo(x, y, z)
+        local me = localPlayer()
+        if not valid(me) then return nil end
+        local l = me:K2_GetActorLocation()
+        return math.sqrt((l.X - x) ^ 2 + (l.Y - y) ^ 2 + (l.Z - z) ^ 2)
+    end
 
     function R.onRemote(cls, x, y, z, px, py, pz, from)
         if #R.inbox < 8 then table.insert(R.inbox, { cls = cls, x = x, y = y, z = z, px = px, py = py, pz = pz, from = from }) end
@@ -143,13 +163,25 @@ function M.new(log, hud, localPlayer)
         for _, ev in ipairs(inbox) do
             R.stats.received = R.stats.received + 1
             local key = keyOf(ev.cls, ev.x, ev.y, ev.z)
+            local dist = distanceTo(ev.px, ev.py, ev.pz)
+            if ev.cls == M.HOST_AT then
+                if R.role == "client" and dist and dist > JOIN_FAR and not R.pending then
+                    R.pending = { at = now + 1, ev = ev }
+                    pcall(hud.notify, "正在把你传送到房主身边", nil, 4)
+                    log(string.format("region: we loaded %.0f from the host, going there", dist))
+                end
+                goto continue
+            end
             if R.role == "host" then send(ev.cls, ev.x, ev.y, ev.z, ev.px, ev.py, ev.pz, ev.from) end
-            if not announced[key] then
+            if not announced[key] and dist and dist < NEAR then
+                announced[key] = true          -- they are next to us: nothing to do
+            elseif not announced[key] then
                 announced[key] = true          -- our own arrival there must not pull them back
                 R.pending = { at = now + TELEPORT_DELAY, ev = ev }
                 pcall(hud.notify, "队友进入了新区域，" .. math.floor(TELEPORT_DELAY) .. " 秒后把你传送到他身边", nil, TELEPORT_DELAY + 1)
                 log("region: teammate entered " .. ev.cls .. ", teleport in " .. TELEPORT_DELAY .. " s")
             end
+            ::continue::
         end
         if R.pending and now >= R.pending.at then
             local ev = R.pending.ev

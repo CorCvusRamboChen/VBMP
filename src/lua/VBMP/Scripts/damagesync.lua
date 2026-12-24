@@ -99,33 +99,44 @@ function M.new(log)
         -- A teammate's grenade / ability copy (abilities.lua) deals no damage here and is never
         -- forwarded: the thrower's own damage already reaches the host. Its damage call names the
         -- local player as causer, so it is recognised by where it happens (D.isCopyDamage).
-        local function copyAt(x, y, z, point)
-            return not applying and D.isCopyDamage ~= nil and D.isCopyDamage(x, y, z, point) == true
+        local function copyAt(x, y, z, point, causer)
+            if applying or D.isCopyDamage == nil then return false end
+            local c = nil
+            pcall(function() c = causer:get() end)
+            return D.isCopyDamage(x, y, z, point, valid(c) and c or nil) == true
         end
-        pcall(RegisterHook, GS .. "ApplyPointDamage", function(_, actor, dmg, dir, _hit, inst, _causer, dtype)
+        -- Clients replay a boss's attack themselves (enemies.lua): its blasts happen there already.
+        local function fromReplayedBoss(causer)
+            if D.role ~= "host" or not D.isReplayedBoss then return false end
+            local ok, r = pcall(function() return D.isReplayedBoss(causer:get()) end)
+            return ok and r == true
+        end
+        pcall(RegisterHook, GS .. "ApplyPointDamage", function(_, actor, dmg, dir, _hit, inst, causer, dtype)
             local zeroed = false
             pcall(function()
                 local a = actor:get()
                 if valid(a) then
                     local l = a:K2_GetActorLocation()
-                    if copyAt(l.X, l.Y, l.Z, true) then dmg:set(0); zeroed = true end
+                    if copyAt(l.X, l.Y, l.Z, true, causer) then dmg:set(0); zeroed = true end
                 end
             end)
             if not zeroed then pcall(onPoint, actor, dmg, dir, inst, dtype) end
         end)
-        pcall(RegisterHook, GS .. "ApplyRadialDamage", function(_, _w, base, origin, radius, dtype, _ign, _causer, inst, full, chan)
+        pcall(RegisterHook, GS .. "ApplyRadialDamage", function(_, _w, base, origin, radius, dtype, _ign, causer, inst, full, chan)
             pcall(function()
                 local o = origin:get()
-                if copyAt(o.X, o.Y, o.Z, false) then base:set(0); return end
+                if copyAt(o.X, o.Y, o.Z, false, causer) then base:set(0); return end
+                if fromReplayedBoss(causer) then return end
                 onRadial({ kind = 0, x = o.X, y = o.Y, z = o.Z, base = base:get(), min = 0, inner = radius:get(),
                     outer = radius:get(), falloff = 0, full = full:get() and 1 or 0, channel = chan:get(),
                     dtype = dtPath(dtype), inst = inst:get() })
             end)
         end)
-        pcall(RegisterHook, GS .. "ApplyRadialDamageWithFalloff", function(_, _w, base, min, origin, inner, outer, falloff, dtype, _ign, _causer, inst, chan)
+        pcall(RegisterHook, GS .. "ApplyRadialDamageWithFalloff", function(_, _w, base, min, origin, inner, outer, falloff, dtype, _ign, causer, inst, chan)
             pcall(function()
                 local o = origin:get()
-                if copyAt(o.X, o.Y, o.Z, false) then base:set(0); min:set(0); return end
+                if copyAt(o.X, o.Y, o.Z, false, causer) then base:set(0); min:set(0); return end
+                if fromReplayedBoss(causer) then return end
                 onRadial({ kind = 1, x = o.X, y = o.Y, z = o.Z, base = base:get(), min = min:get(), inner = inner:get(),
                     outer = outer:get(), falloff = falloff:get(), full = 0, channel = chan:get(),
                     dtype = dtPath(dtype), inst = inst:get() })
@@ -197,7 +208,7 @@ function M.new(log)
         -- on a client it is an enemy field (must hurt only our own player - mirrors are immune).
         local world = aggro.localController() or FindFirstOf("GI_LimaGameInstance_C")
         local me = aggro.localPlayer()
-        local shield = (D.role == "host") and valid(me)
+        local shield = (D.role == "host") and valid(me) and me.bCanBeDamaged ~= false
         if shield then me.bCanBeDamaged = false end
         local pc = (D.role == "host") and aggro.localController() or nil
         applying = true
@@ -250,6 +261,8 @@ function M.new(log)
             end
         end
     end
+
+    function D.worldChanged() D.out, D.inbox = {}, {} end
 
     function D.clear() D.role = nil; D.out, D.inbox = {}, {} end
 

@@ -63,6 +63,11 @@ M.T = {
     LOG_REQ = 33,       -- "<B"         host <-> client after a join: send me your logs (peerlogs.lua)
     LOG_CHUNK = 34,     -- "<s1I4I4s2"  a piece of a log: tag (steam/game/update), total, offset, bytes
     BOSS_BAR = 35,      -- "<Bffffs1BH" host -> clients: a call on the boss health bar (bossbar.lua)
+    RESYNC = 37,        -- "<s2"        client -> host: my world (this level) is ready, send me its state
+    ENEMY_ANIM = 38,    -- "<I4Bffs2s1" host -> clients: net id, 1 montage (a rate, b start) / 2 boss attack
+                        --              (a number), montage path, section (enemies.lua)
+    GAME_INFO = 39,     -- "<s1s1"      both ways after a join: Steam build id of the game, VBMP version
+    REJOIN = 40,        -- ""           host -> a client it dropped that still sends: say HELLO again
     ABILITY = 36,       -- "<s1fffffffff" a player's grenade / ability actor: kind, location, rotation, velocity (abilities.lua)
 }
 M.NAMES = {}
@@ -106,6 +111,10 @@ local BODY = {
     [M.T.LOG_CHUNK] = "<s1I4I4s2",
     [M.T.BOSS_BAR] = "<Bffffs1BH",
     [M.T.ABILITY] = "<s1fffffffff",
+    [M.T.RESYNC] = "<s2",
+    [M.T.ENEMY_ANIM] = "<I4Bffs2s1",
+    [M.T.GAME_INFO] = "<s1s1",
+    [M.T.REJOIN] = "",
 }
 
 -- s1 strings hold at most 255 bytes.
@@ -124,6 +133,8 @@ function M.encode(kind, sender, ...)
     elseif kind == M.T.DST_BREAK then args[1] = clip(args[1], 255)
     elseif kind == M.T.DST_HIT then args[1] = clip(args[1], 255); args[6] = clip(args[6], 255)
     elseif kind == M.T.RADIAL then args[12] = clip(args[12], 255)
+    elseif kind == M.T.ENEMY_ANIM then args[6] = clip(args[6], 255)
+    elseif kind == M.T.GAME_INFO then args[1], args[2] = clip(args[1], 255), clip(args[2], 255)
     elseif kind == M.T.INTERACT or kind == M.T.STORY or kind == M.T.REGION or kind == M.T.MISSION then args[1] = clip(args[1], 255) end
     local body = fmt ~= "" and string.pack(fmt, table.unpack(args, 1, select("#", ...))) or ""
     return string.pack(HDR, "VB", M.VERSION, kind, sender) .. body

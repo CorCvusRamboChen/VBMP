@@ -486,6 +486,13 @@ function M.new(log, E)
         end
     end
 
+    -- New world: every actor these refer to is gone.
+    function A.worldChanged()
+        for _, s in pairs(A.stands) do s.actor, s.nextSpawn = nil, 0 end
+        A.chars, A.assigned, A.hitBy, A.redirects, A.since, A.shifted, A.hits = {}, {}, {}, {}, {}, {}, {}
+        fireId = nil
+    end
+
     function A.clear()
         for peer in pairs(A.stands) do removeStand(peer, "session ended") end
         A.stands, A.chars, A.assigned, A.hitBy, A.redirects, A.since, A.shifted = {}, {}, {}, {}, {}, {}, {}
