@@ -31,11 +31,7 @@ local MAX_SHOTS_QUEUED = 24
 local IDENTITY = { Rotation = { X = 0, Y = 0, Z = 0, W = 1 }, Translation = { X = 0, Y = 0, Z = 0 }, Scale3D = { X = 1, Y = 1, Z = 1 } }
 
 local function valid(o) return type(o) == "userdata" and o:IsValid() end
-local function findOrLoad(path)
-    local o = StaticFindObject(path)
-    if not valid(o) then pcall(LoadAsset, path); o = StaticFindObject(path) end
-    return valid(o) and o or nil
-end
+local findOrLoad = require("loading").get       -- object, or nil and "loading" / "missing"
 local function dirOf(yaw, pitch)
     local y, p = math.rad(yaw), math.rad(pitch)
     return { X = math.cos(p) * math.cos(y), Y = math.cos(p) * math.sin(y), Z = math.sin(p) }
@@ -118,7 +114,8 @@ function M.new(log, opts)
 
     local function giveGear(v)
         if not valid(v.actor) or not v.gear or v.gearOn == v.gear then return end
-        local data = findOrLoad(v.gear)
+        local data, why = findOrLoad(v.gear)
+        if why == "loading" then return end          -- next tick
         if not data then v.gearOn = v.gear; log("avatars: weapon data not found " .. v.gear); return end
         local ok, err = pcall(function() v.actor:GiveWeapons(data, nil) end)
         v.gearOn = v.gear
@@ -151,7 +148,11 @@ function M.new(log, opts)
     function V.currentGear()
         local me = localPlayer()
         if not valid(me) then return nil end
-        local ok, path = pcall(function() return me.CurrentlyEquipedWeapon.WeaponData:GetFullName():match("%S+$") end)
+        local ok, path = pcall(function()
+            local w = me.CurrentlyEquipedWeapon
+            local d = valid(w) and w.WeaponData or nil
+            return valid(d) and d:GetFullName():match("%S+$") or nil    -- GetFullName on an empty object crashes the game
+        end)
         return ok and path or nil
     end
 

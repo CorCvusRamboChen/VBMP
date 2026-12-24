@@ -222,6 +222,7 @@ function M.new(log, opts)
                 if replaying then return end
                 pcall(function()
                     local a = self:get()
+                    if not valid(a) then return end
                     local l = a:K2_GetActorLocation()
                     local key = keyOf(a:GetClass():GetFName():ToString(), l.X, l.Y, l.Z, 0)
                     if forced[key] then resetPending[key] = true end

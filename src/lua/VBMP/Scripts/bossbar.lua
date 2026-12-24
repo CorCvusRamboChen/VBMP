@@ -88,8 +88,7 @@ function M.new(log, opts)
 
     local function makeBar()
         dropBar()                       -- one fight, one bar
-        local cls = StaticFindObject(CLASS)
-        if not valid(cls) then pcall(LoadAsset, CLASS); cls = StaticFindObject(CLASS) end
+        local cls = require("loading").get(CLASS)
         local owner = pc()
         if not valid(cls) or not valid(owner) then return nil end
         local lib = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")

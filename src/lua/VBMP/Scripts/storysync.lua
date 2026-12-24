@@ -49,7 +49,10 @@ function M.new(log)
     end
 
     local function seqName(a)
-        local ok, n = pcall(function() return a.SequenceToPlay:GetFName():ToString() end)
+        local ok, n = pcall(function()
+            local s = a.SequenceToPlay
+            return valid(s) and s:GetFName():ToString() or "?"       -- GetFName on an empty object crashes the game
+        end)
         return ok and n or "?"
     end
 

@@ -69,6 +69,8 @@
 - **存档落盘是异步的**：`MasterSave()` / `SaveGameData(false)` 返回后约 0.2 秒文件才更新，要等文件内容变了再读
 - **同名关卡重开**：死亡界面"继续"载入的还是同一个关卡名；判断世界换没换用 `localState.world`（`main.lua` 的 `worldGen`）
 - **读已销毁的 Actor 的组件会卡死游戏**（2026-12-24，读刚销毁的 `SkeletalMeshActor` 的网格资源）：`FindAllOf` 在垃圾回收（约 60 秒一次）前仍会返回它们，`IsValid` 也为真。对它们调用函数什么都不执行，位置返回 (0,0,0)、`IsActorBeingDestroyed()` 返回 false，所以不能靠后者判断；位置正好是原点就当它已经没了，不要再读它的组件
+- **两种 `pcall` 拦不住的崩溃**（2026-12-24，`research/phase5-01-maturity.md` 1.8）：①对空对象调用 `GetClass` / `GetFName` / `GetFullName`，hook 参数和对象属性都可能是空的，先 `valid(o)`（CI 有 `tools/ci/lint_empty_objects.lua`）；②用还在后台加载的类生成 Actor，要用 `loading.get(路径)` 取类，返回 `"loading"` 就下一拍再试
+- **游戏崩了先看崩溃报告**：`Saved\Crashes\` 里的 `CrashContext.runtime-xml`；测试时游戏不回应多半是崩了，不是卡死
 - **读不存在的属性不报错**：`a.ProjectileMovement.Velocity.X` 在没有这个组件时返回 `TrivialObject`，`pcall` 抓不到，要用 `type(v) == "number"` 判断
 - **撤离任务**（2026-11-13，`research/phase4-09-extraction.md`）：`PlayerInZone` 每调用一次多一个上传计时器（不是幂等的）；任务失败时也会调用 `StrongholdCompleted`，`Failed?` 在之后才设上，所以判断成败要延后再看；客户端删掉撤离任务刚刷出的敌人会崩，要先 `StopSpawner`；用 `K2_SetActorLocation` 传送不一定触发区域进出的重叠事件，判断在不在区域里用距离；同一个世界里手动生成第二套撤离任务会关联不上，测试要重启
 - **队友化身**（2026-11-12，`research/phase4-08-avatars.md`）：每个 `CH_LimaCharacter_C` 都会建自己的可见 HUD（`PlayerIcons`、`MissionHUD`），盖在本地 HUD 上，生成的化身 / 替身要折叠它们。武器子 Actor 的 `GetOwner()` 为空，判断"是不是我的枪"要和 `CurrentlyEquipedWeapon` 比地址。注入开火用 `IA_Shoot`（`IA_Fire` 不开枪），hook 每颗子弹用 `BP_Weapon_Base_C:FireProjectile`

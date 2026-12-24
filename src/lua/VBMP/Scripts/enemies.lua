@@ -26,6 +26,8 @@
 -- Spawning/destroying never happens inside a hook callback (that deadlocked the game thread):
 --   hooks only queue work, the network loop (a game-thread delayed action) does it.
 
+local loading = require("loading")
+
 local M = {}
 local aggroLib = require("aggro")
 local localPlayer = aggroLib.localPlayer   -- pc.Pawn: FindFirstOf may return an aggro stand-in
@@ -72,6 +74,7 @@ local MONTAGE_PROXY = "/Script/AnimGraphRuntime.PlayMontageCallbackProxy:CreateP
 local ANIM_MONTAGE, ANIM_ATTACK, ANIM_STAGE = 1, 2, 3     -- 3: a boss stage ended (a = Stage), its loot drops
 local BOSS_REPLAY_FOR = 8       -- s after a replayed boss attack in which its bullets/blasts are not forwarded
 local RESPAWN_TRIES = 5         -- a mirror whose actor vanished is made again at most this often
+local PROP_LIFE = 30            -- s a client keeps a boss of the intro sequence that the sequence did not remove
 local INTERP_DELAY = 0.12
 local KEEP = 1.0
 
@@ -714,8 +717,7 @@ function M.new(log, hud)
                         e.actor:SpawnBossStageLoot()
                         log(string.format("enemies: boss mirror #%d, stage %d, loot dropped", ev.id, e.actor.Stage))
                     else
-                        local m = StaticFindObject(ev.path)
-                        if not valid(m) then pcall(LoadAsset, ev.path); m = StaticFindObject(ev.path) end
+                        local m = loading.get(ev.path)
                         if valid(m) then
                             local sec = ev.section ~= "" and ev.section ~= "None" and FName(ev.section) or FName("None")
                             e.actor:PlayAnimMontage(m, ev.a > 0 and ev.a or 1, sec)
@@ -819,8 +821,18 @@ function M.new(log, hud)
     end
 
     local function spawnMirror(world, p)
-        local cls = findClass(p.path)
+        local cls, why = loading.get(p.path)
+        if why == "loading" then                     -- spawning it now would crash the game (loading.lua)
+            if not p.waiting then
+                p.waiting = os.clock()
+                E.stats.waited = (E.stats.waited or 0) + 1
+                if E.stats.waited <= 10 then log(string.format("enemies: mirror #%d waits, %s is still being loaded", p.id, p.path:match("([^.]+)$") or p.path)) end
+            end
+            table.insert(E.pendingSpawns, p)
+            return
+        end
         if not cls then log("enemies: class not loadable " .. p.path); return end
+        if p.waiting and E.stats.waited <= 10 then log(string.format("enemies: mirror #%d waited %.2f s", p.id, os.clock() - p.waiting)) end
         local actor = world:SpawnActor(cls, { X = p.x, Y = p.y, Z = p.z }, { Pitch = 0, Yaw = p.yaw, Roll = 0 })
         if not valid(actor) then log("enemies: spawn failed for #" .. p.id); return end
         E.mirrors[actor:GetAddress()] = p.id         -- before anything can call AddEnemyPool
@@ -876,6 +888,13 @@ function M.new(log, hud)
                 end
                 -- Host health -> mirror (and its bar); keep the mirror alive until the host
                 -- says it died, so local damage alone never kills it.
+                -- An enemy works out its own health again some time after it was made (a boss after its
+                -- intro): 64172 here, 53022 on the host, until its next hit. So look once a second.
+                if e.shownHp and (e.hostMaxHp or 0) > 0 and os.clock() >= (e.hpCheck or 0) then
+                    e.hpCheck = os.clock() + 1
+                    local own = num(e.actor, "MaxHealth")
+                    if own and math.abs(own - e.hostMaxHp) > 1 then e.shownHp = nil end
+                end
                 if e.hostHp and e.hostHp ~= e.shownHp and not e.dead then
                     e.shownHp = e.hostHp
                     local hp = math.max(e.hostHp, 1)

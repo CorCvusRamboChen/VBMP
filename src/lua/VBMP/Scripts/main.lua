@@ -125,6 +125,7 @@ local function localState()
     local level, world = nil, nil
     pcall(function()
         local w = player:GetWorld()
+        if not valid(w) then return end         -- between two levels; GetFName on an empty object crashes the game
         level = w:GetFName():ToString()
         world = string.format("%s#%d@%x", level, worldGen, w:GetAddress())
     end)
@@ -683,7 +684,10 @@ local function renderStep()
         pcall(function() cameraYaw = pc.PlayerCameraManager:GetCameraRotation().Yaw end)
     end
     local level = nil
-    pcall(function() level = player:GetWorld():GetFName():ToString() end)
+    pcall(function()
+        local w = player:GetWorld()
+        if valid(w) then level = w:GetFName():ToString() end
+    end)
     local me = nil
     pcall(function() me = player:K2_GetActorLocation() end)
     puppets.tick({ now = now, level = level, halfHeight = halfHeight, cameraYaw = cameraYaw, me = me })

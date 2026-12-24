@@ -21,7 +21,10 @@
 -- hooks (native parameter edits stick) and never forwarded: the real damage already travels as
 -- the thrower's own radial / hit forwarding (damagesync.lua, enemies.lua).
 
+local loading = require("loading")
+
 local M = {}
+local LOAD_TRIES = 30       -- network ticks to wait for a class that is still being loaded
 
 local DIR = "/Game/ProjectLima/Blueprints/Mods/AbilityActors/"
 local KINDS = { "ImpactGrenade", "SwordGrenade", "ThrowingKnife", "ClusterScatter", "MineFabricator",
@@ -53,7 +56,10 @@ function M.new(log)
         local ok, err = pcall(RegisterHook, "/Script/Engine.GameplayStatics:FinishSpawningActor", function(_, actor)
             if spawning or not A.role or #A.out >= MAX_QUEUE then return end
             pcall(function()
+                -- The game passes an empty object when a spawn failed. GetClass / GetFName on an empty
+                -- object crash the game, pcall or not (dual test 2026-12-24, in a boss fight).
                 local a = actor:get()
+                if not valid(a) then return end
                 local kind = a:GetClass():GetFName():ToString():match("^BP_ABL_(.+)_C$")
                 if kind and known[kind] then table.insert(A.out, { kind = kind, actor = a }) end
             end)
@@ -106,9 +112,8 @@ function M.new(log)
     end
 
     local function spawnCopy(world, ev)
-        local cls = StaticFindObject(pathOf(ev.kind))
-        if not valid(cls) then pcall(LoadAsset, pathOf(ev.kind)); cls = StaticFindObject(pathOf(ev.kind)) end
-        if not valid(cls) then return false, "no class" end
+        local cls, why = loading.get(pathOf(ev.kind))
+        if not cls then return false, why end
         spawning = true
         local ok, a = pcall(function()
             return world:SpawnActor(cls, { X = ev.x, Y = ev.y, Z = ev.z }, { Pitch = ev.pitch, Yaw = ev.yaw, Roll = ev.roll })
@@ -159,6 +164,9 @@ function M.new(log)
             if ok then
                 A.stats.shown = A.stats.shown + 1
                 if A.stats.shown <= 20 then log("abilities: teammate's " .. ev.kind .. " shown") end
+            elseif err == "loading" and (ev.tries or 0) < LOAD_TRIES then
+                ev.tries = (ev.tries or 0) + 1
+                table.insert(A.inbox, ev)
             elseif A.stats.shown + 1 <= 5 then
                 log("abilities: " .. ev.kind .. " failed: " .. tostring(err))
             end

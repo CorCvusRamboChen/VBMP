@@ -41,14 +41,7 @@ local IDENTITY = { Rotation = { X = 0, Y = 0, Z = 0, W = 1 }, Translation = { X 
 
 local function valid(o) return o ~= nil and o:IsValid() end
 
-local function findOrLoad(path)
-    local obj = StaticFindObject(path)
-    if valid(obj) then return obj end
-    pcall(LoadAsset, path)
-    obj = StaticFindObject(path)
-    if valid(obj) then return obj end
-    return nil
-end
+local findOrLoad = require("loading").get       -- object, or nil and "loading" / "missing"
 
 local function lerp(a, b, t) return a + (b - a) * t end
 local function lerpYaw(a, b, t) return a + ((b - a + 540) % 360 - 180) * t end
@@ -227,7 +220,9 @@ function M.new(log)
     -- ctx: { now, world }
     function P.spawnPending(ctx)
         for _, p in pairs(P.peers) do
-            if p.wantSpawn and not valid(p.actor) and valid(ctx.world) then
+            local _, why = nil, nil
+            if p.wantSpawn and not valid(p.actor) then _, why = findOrLoad(BODY_MESH) end
+            if p.wantSpawn and not valid(p.actor) and valid(ctx.world) and why ~= "loading" then
                 p.actor = spawnPuppet(p, ctx.world, p.wantSpawn)
                 p.wantSpawn = nil
             end
