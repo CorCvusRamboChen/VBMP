@@ -77,7 +77,7 @@
 - **打开背包（I）或地图（M）时，控制器的 Pawn 是地下的地图镜头 `CH_MapViewCamera_C`**，不是玩家（2026-12-24，真实按键实测）：本地玩家一律用 `aggro.localPlayer()`，不要直接读 `pc().Pawn`。`TransitionOutMap()` 把控制权还给角色
 - **原版画风的界面**（2026-12-24，`research/phase5-02-native-ui.md`）：用 `gameui.lua`（空白屏幕压进 `MenuStack`、`WBP_BasicButton_C` 按钮）。主菜单的"继续"被别的屏幕盖住时不会往下走，要先退掉上面的屏幕（`gameui.playMenu()`）。换关前必须关掉自己的屏幕，它跨关卡不销毁
 - **游戏没有躺倒 / 爬行动画**：倒地是把游侠模型放倒（Roll 80）加踉跄动画；自己视角改 `CameraLagRoot` 的相对 Z 和 `CameraAdditionalRoll`；禁用动作用 `MASTER_Can…?`
-- **双开自测（推荐）**：`.\tools\dualtest-start.ps1 -SaveSlot <名字> -Join`（约 40 秒，先备份存档再部署、启动两个游戏并加入）；`tools/gx.sh [-l N] A x.lua B '代码'` 在两个游戏里跑 Lua（1.5–3 秒，每次每边只能一段）；`tools/remote/freeze.ps1` 冻结一边模拟断线（超时 45 秒）；`tools/remote/dual_stop.ps1 -Restore <存档槽>` 只关自己启动的游戏并恢复存档
+- **双开自测（推荐）**：`.\tools\dualtest-start.ps1 -SaveSlot <名字> -Join`（约 40 秒，先备份存档再部署、启动两个游戏并加入）；`tools/gx.sh [-l N] A x.lua B '代码'` 在两个游戏里跑 Lua（1.5–3 秒，每次每边只能一段）；`tools/remote/freeze.ps1` 冻结一边模拟断线（超时 45 秒）；`tools/remote/send_key.ps1` 只往一个测试窗口发真实按键（Esc、I、M、按住 E）；`tools/remote/dual_stop.ps1 -Restore <存档槽>` 只关自己启动的游戏并恢复存档
 - **离线测试**：`tools/ci/test_{codec,session,transport}.lua`（CI 也跑），改会话 / 协议前后都要跑
 - **自测**：`tools/selftest-start.ps1` 启动游戏并点"继续"（从不点"新游戏"），`tools/dev.ps1` 在游戏里执行 Lua 和截图（需要启用 VBDev）。测试前先存档槽，测完恢复。**不要从 ssh 直接运行 `steam.exe`**，游戏要通过 `launch_game.ps1`（一次性计划任务）在用户桌面里启动
 
